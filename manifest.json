@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.devmarkpro.quickprompt",
+  "name": "QuickPrompt",
+  "version": "0.1.0",
+  "author": "Mark Karamyar",
+  "license": "MIT",
+  "homepage": "https://github.com/devmarkpro/omarchy-quickprompt",
+  "description": "Run reusable AI prompts on selected text with your Omarchy coding agents, stream results in a native overlay, refine in place, and paste back.",
+  "kinds": [
+    "service",
+    "overlay",
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "service": "Service.qml",
+    "overlay": "Overlay.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "QuickPrompt",
+    "description": "Quick launcher and live running indicator for QuickPrompt.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

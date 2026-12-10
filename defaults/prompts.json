@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "defaultSystem": "Return only the final result without preamble, explanations, or markdown code fences unless the prompt asks for them.",
+  "prompts": [
+    {
+      "id": "translate",
+      "name": "Translate",
+      "icon": "󰗊",
+      "agent": "",
+      "model": "",
+      "template": "Translate the following text into {language:English|Spanish|French|German|Persian|Dutch|Portuguese|Japanese|Chinese|Arabic}. Preserve tone, meaning, and formatting:\n\n{selection}",
+      "system": ""
+    },
+    {
+      "id": "fix-grammar",
+      "name": "Fix Grammar",
+      "icon": "󰓆",
+      "agent": "",
+      "model": "",
+      "template": "Fix grammar, spelling, punctuation, and awkward phrasing while preserving the original meaning and voice:\n\n{selection}",
+      "system": ""
+    },
+    {
+      "id": "make-concise",
+      "name": "Make Concise",
+      "icon": "󰁍",
+      "agent": "",
+      "model": "",
+      "template": "Rewrite the following text so it is shorter, clearer, and more direct without losing key information:\n\n{selection}",
+      "system": ""
+    },
+    {
+      "id": "make-tweet",
+      "name": "Make It a Tweet",
+      "icon": "󰕄",
+      "agent": "",
+      "model": "",
+      "template": "Turn the following into a {tone:Punchy|Casual|Technical|Thread} post for X/Twitter. Keep it crisp, natural, and free of hashtags or filler:\n\n{selection}",
+      "system": ""
+    },
+    {
+      "id": "explain-simply",
+      "name": "Explain Simply",
+      "icon": "󰠗",
+      "agent": "",
+      "model": "",
+      "template": "Explain the following clearly and concisely in plain language:\n\n{selection}",
+      "system": "Be clear, concrete, and concise. Avoid filler."
+    },
+    {
+      "id": "change-tone",
+      "name": "Change Tone",
+      "icon": "󰙃",
+      "agent": "",
+      "model": "",
+      "template": "Rewrite the following text in a {tone:Professional|Friendly|Direct|Polite} tone while keeping the exact meaning:\n\n{selection}",
+      "system": ""
+    },
+    {
+      "id": "ask-anything",
+      "name": "Ask Anything",
+      "icon": "󰭹",
+      "agent": "",
+      "model": "",
+      "template": "{instruction}\n\n{selection}",
+      "system": "Be direct, helpful, and concise."
+    }
+  ]
+}

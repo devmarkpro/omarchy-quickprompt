@@ -1,0 +1,110 @@
+# QuickPrompt
+
+Run reusable AI prompts on selected text anywhere in Omarchy, stream the answer in a native overlay, refine it in place, and paste it back into the active window.
+
+QuickPrompt uses the coding agents you already have installed and signed into in Omarchy (`omarchy-default-agent`), so there are no separate API keys to configure. It follows your active Omarchy theme, font, corner radius, and animation settings live.
+
+![QuickPrompt picker overlay](preview.png)
+
+## What you get
+
+- A split-pane overlay (`875x600`, matching Omarchy's clipboard manager) with fuzzy prompt search on the left and a live inspector plus captured selection preview on the right.
+- Seven starter prompts ready out of the box: Translate, Fix Grammar, Make Concise, Make It a Tweet, Explain Simply, Change Tone, and Ask Anything.
+- Inline dropdown placeholders in the picker. Pressing `Enter` runs immediately with your last choice, and pressing `Tab` opens the searchable dropdown in place so you can pick a language or tone and run in one step.
+- Live streaming output capped at a readable 640px measure, with natural RTL paragraph flow for Persian and Arabic, an optional `Ctrl+O` original text preview, and an inline refinement field for follow-up tweaks before pasting.
+- An in-overlay prompt editor (`Ctrl+N` / `Ctrl+E`) to create, edit, and delete prompts, pick any installed Omarchy agent, and choose from models loaded dynamically for that agent.
+- A persistent background worker that keeps ACP-capable agents (`agy`, `opencode`) warm between runs while isolating each prompt in a fresh session, with streaming one-shot adapters for `claude`, `codex`, `pi`, `local`, and other Omarchy coding agents.
+
+## Install
+
+Requires Omarchy with Quickshell plugin support, Python 3.12+, `wl-clipboard`, and at least one coding agent configured in Omarchy.
+
+Find QuickPrompt on the [Omarchy plugin marketplace](https://plugins.omarchy.org/), or install it directly from GitHub:
+
+```sh
+omarchy plugin add https://github.com/devmarkpro/omarchy-quickprompt.git --enable
+```
+
+If you prefer not to keep an icon in the bar, you can remove the bar widget and keep the plugin enabled under `plugins` in `~/.config/omarchy/shell.json`. The overlay and background service still load on demand.
+
+## Keybindings
+
+Add a Hyprland binding in `~/.config/hypr/bindings.lua` to summon the picker (`Super+Alt+P` does not clash with default Omarchy bindings):
+
+```lua
+o.bind("SUPER + ALT + P", "QuickPrompt", { panel = "io.github.devmarkpro.quickprompt" })
+```
+
+You can also bind any individual prompt directly so it skips the picker and runs on your selection right away:
+
+```lua
+o.bind("SUPER + ALT + G", "Fix Grammar", "omarchy-shell shell summon io.github.devmarkpro.quickprompt '{\"promptId\":\"fix-grammar\"}'")
+```
+
+The prompt editor has a copy-keybind button in its header that puts the exact `o.bind(...)` snippet for that prompt on your clipboard.
+
+### Overlay shortcuts
+
+| Context | Key | Action |
+| --- | --- | --- |
+| Picker | `Up` / `Down` or `Ctrl+J` / `Ctrl+K` | Move selection |
+| Picker | `Enter` | Run highlighted prompt |
+| Picker | `Tab` | Change inline dropdown option (language, tone) and run |
+| Picker | `Ctrl+Tab` | Switch context between primary selection and clipboard |
+| Picker | `Ctrl+N` / `Ctrl+E` / `Delete` | New, edit, or delete prompt |
+| Result | `Enter` (empty refine field) | Paste into previous window (or copy when paste is unsafe) |
+| Result | `Enter` (with text) | Send a follow-up refinement to the active session |
+| Result | `Shift+Enter` or `Ctrl+C` | Copy result to clipboard and close |
+| Result | `Ctrl+R` | Regenerate |
+| Result | `Ctrl+O` | Toggle original selection comparison |
+| Studio | `Ctrl+S` or `Ctrl+Enter` | Save prompt |
+| Anywhere | `Esc` | Close dropdown -> cancel stream -> clear field -> go back -> close |
+
+## Placeholders
+
+Placeholders live directly in the prompt template, so creating a prompt with options needs no extra form fields:
+
+- `{selection}` inserts the text selected before summoning (falls back to clipboard if primary selection is empty, or opens an input box if both are empty).
+- `{clipboard}` inserts the current clipboard text.
+- `{name}` prompts for free-text input before running (for example, `{instruction}`).
+- `{name:Option 1|Option 2|Option 3}` renders an inline searchable dropdown in the picker and remembers your last choice per prompt (for example, `{language:English|Spanish|French|German|Persian}`).
+
+## Agents, warm sessions, and paste safety
+
+- Each prompt defaults to whatever agent is active in `omarchy-default-agent` and updates automatically when you switch defaults. You can also pin a specific agent and model per prompt.
+- For `agy` and `opencode`, `worker/runner.py` keeps an ACP server warm in the background (with `--include-default-customizations=false` on `agy` to skip coding MCP servers) and creates a fresh `session/new` per run so past prompts never bleed into new ones. Idle warm servers stop after 20 minutes.
+- Tool permission requests from ACP servers are denied automatically so text-transform prompts never edit files or run shell commands.
+- Model lists are cached in `~/.cache/omarchy/quickprompt/models.json` so the editor opens without blocking, then refreshed in the background.
+- On paste, QuickPrompt closes the overlay, waits for the recorded Hyprland window address to regain focus (up to 300 ms), and then dispatches `o.universal_paste`. If focus does not return, it keeps the output on the clipboard and sends a notification.
+- When context came from clipboard fallback rather than a primary selection, or when pasting multi-line text into a terminal window, `Enter` defaults to Copy (and trims trailing newlines for terminals) so you do not overwrite unrelated content or run unintended shell commands.
+
+## Data locations
+
+- User prompts and remembered choices: `~/.config/omarchy/quickprompt/prompts.json` (seeded from `defaults/prompts.json` on first run)
+- Cached model lists and isolated worker working directory: `~/.cache/omarchy/quickprompt/`
+
+## Removal
+
+Remove the plugin and disable its bar widget:
+
+```sh
+omarchy plugin remove io.github.devmarkpro.quickprompt
+```
+
+Then delete any `io.github.devmarkpro.quickprompt` keybindings you added to `~/.config/hypr/bindings.lua`. If you also want to delete your saved prompts and cached model lists:
+
+```sh
+rm -rf ~/.config/omarchy/quickprompt ~/.cache/omarchy/quickprompt
+```
+
+## Development
+
+```sh
+omarchy plugin validate .
+python3 tests/test_quickprompt.py -v
+omarchy agent look plugin .
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
