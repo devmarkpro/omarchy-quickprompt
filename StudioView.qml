@@ -25,6 +25,7 @@ Item {
   property string selectedAgent: ""
   property string selectedModel: ""
   property bool systemExpanded: false
+  property bool recordingShortcut: false
   property string validationError: ""
   property bool bindCopiedFlash: false
 
@@ -67,6 +68,7 @@ Item {
   function loadPrompt(promptObj) {
     validationError = ""
     bindCopiedFlash = false
+    recordingShortcut = false
     if (promptObj) {
       editingExisting = true
       promptId = String(promptObj.id || "")
@@ -74,6 +76,7 @@ Item {
       iconField.text = String(promptObj.icon || "󰭹")
       selectedAgent = String(promptObj.agent || "")
       selectedModel = String(promptObj.model || "")
+      shortcutField.text = PromptModel.formatShortcutDisplay(promptObj.shortcut)
       templateArea.text = String(promptObj.template || "")
       systemArea.text = String(promptObj.system || "")
       systemExpanded = systemArea.text.trim().length > 0
@@ -84,6 +87,7 @@ Item {
       iconField.text = "󰭹"
       selectedAgent = ""
       selectedModel = ""
+      shortcutField.text = ""
       templateArea.text = "{selection}"
       systemArea.text = ""
       systemExpanded = false
@@ -95,7 +99,19 @@ Item {
     Qt.callLater(function() { nameField.forceActiveFocus() })
   }
 
+  function startRecordingShortcut() {
+    validationError = ""
+    recordingShortcut = true
+    Qt.callLater(function() { shortcutRecorder.forceActiveFocus() })
+  }
+
+  function stopRecordingShortcut() {
+    recordingShortcut = false
+    Qt.callLater(function() { shortcutField.forceActiveFocus() })
+  }
+
   function handleEscape() {
+    if (recordingShortcut) { stopRecordingShortcut(); return true }
     if (agentDropdown.popupOpen) { agentDropdown.close(); return true }
     if (modelDropdown.popupOpen) { modelDropdown.close(); return true }
     backRequested()
@@ -103,8 +119,11 @@ Item {
   }
 
   function attemptSave() {
+    recordingShortcut = false
     var name = nameField.text.trim()
     var tpl = templateArea.text.trim()
+    var rawShortcut = shortcutField.text.trim()
+    var normShortcut = PromptModel.normalizeShortcut(rawShortcut)
     if (!name) {
       validationError = strings.t("studio.validationName")
       nameField.forceActiveFocus()
@@ -115,6 +134,19 @@ Item {
       templateArea.forceActiveFocus()
       return
     }
+    if (rawShortcut.length > 0 && normShortcut === null) {
+      validationError = strings.t("studio.validationShortcut")
+      shortcutField.forceActiveFocus()
+      return
+    }
+    if (normShortcut && service) {
+      var conflict = service.findPromptByShortcut(normShortcut, editingExisting ? promptId : "")
+      if (conflict) {
+        validationError = strings.t("studio.validationShortcutDuplicate").arg(PromptModel.stripMarkup(conflict.name))
+        shortcutField.forceActiveFocus()
+        return
+      }
+    }
     validationError = ""
     var obj = {
       id: editingExisting ? promptId : "",
@@ -122,6 +154,7 @@ Item {
       icon: iconField.text.trim() || "󰭹",
       agent: selectedAgent,
       model: selectedModel,
+      shortcut: normShortcut || "",
       template: templateArea.text,
       system: systemArea.text.trim()
     }
@@ -135,7 +168,8 @@ Item {
     if (!service) return
     var tempObj = {
       id: editingExisting && promptId ? promptId : PromptModel.slugify(nameField.text.trim()),
-      name: nameField.text.trim() || "Prompt"
+      name: nameField.text.trim() || "Prompt",
+      shortcut: shortcutField.text.trim()
     }
     service.copyText(PromptModel.hyprBindSnippet(tempObj))
     bindCopiedFlash = true
@@ -147,6 +181,19 @@ Item {
     interval: 1600
     repeat: false
     onTriggered: root.bindCopiedFlash = false
+  }
+
+  // Fallback key handler when focus sits on a button, dropdown, or the form surface.
+  Keys.onPressed: function(event) {
+    if (root.modalOpen || root.recordingShortcut) return
+    if (event.key === Qt.Key_Escape) {
+      root.handleEscape()
+      event.accepted = true
+    } else if ((event.modifiers & Qt.ControlModifier)
+        && (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+      root.attemptSave()
+      event.accepted = true
+    }
   }
 
   Column {
@@ -204,7 +251,9 @@ Item {
         }
 
         PanelActionButton {
+          id: copyBindBtn
           enabled: !root.modalOpen
+          focusable: true
           iconText: "󰌌"
           tooltipText: root.strings.t("studio.copyBind")
           foreground: Util.alpha(root.foreground, 0.55)
@@ -214,8 +263,10 @@ Item {
         }
 
         PanelActionButton {
+          id: deleteBtn
           visible: root.editingExisting
           enabled: !root.modalOpen
+          focusable: true
           iconText: "󰆴"
           tooltipText: root.strings.t("studio.delete")
           foreground: Util.alpha(root.foreground, 0.55)
@@ -408,6 +459,7 @@ Item {
                   id: refreshModelsBtn
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
+                  focusable: true
                   iconText: "󰑐"
                   tooltipText: root.strings.t("studio.refreshModels")
                   foreground: Util.alpha(root.foreground, 0.55)
@@ -434,7 +486,130 @@ Item {
             }
           }
 
-          // Field 4: Prompt template (inline {var:a|b|c} syntax, Tab moves focus)
+          // Field 4: Global Hyprland shortcut (record or type directly)
+          Column {
+            width: parent.width
+            spacing: Style.spacing.xs
+
+            Item {
+              width: parent.width
+              height: shortcutLabel.implicitHeight
+
+              SectionLabel {
+                id: shortcutLabel
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.strings.t("studio.shortcut")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              PlainText {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.strings.t("studio.shortcutHint")
+                color: Util.alpha(root.foreground, 0.55)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.spacing.sm
+
+              Item {
+                width: parent.width - recordShortcutBtn.implicitWidth - Style.spacing.sm
+                  - (clearShortcutBtn.visible ? (clearShortcutBtn.implicitWidth + Style.spacing.sm) : 0)
+                height: shortcutField.implicitHeight
+
+                TextField {
+                  id: shortcutField
+                  anchors.fill: parent
+                  enabled: !root.recordingShortcut
+                  foreground: root.foreground
+                  accent: root.selectedText
+                  font.family: root.fontFamily
+                  placeholderText: root.recordingShortcut
+                    ? root.strings.t("studio.shortcutRecording")
+                    : root.strings.t("studio.shortcutPlaceholder")
+                  Keys.onPressed: function(event) {
+                    if (event.key === Qt.Key_Escape) { root.handleEscape(); event.accepted = true }
+                    else if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                      root.attemptSave(); event.accepted = true
+                    }
+                  }
+                }
+
+                Item {
+                  id: shortcutRecorder
+                  anchors.fill: parent
+                  visible: root.recordingShortcut
+                  focus: root.recordingShortcut
+
+                  Keys.onPressed: function(event) {
+                    if (!root.recordingShortcut) return
+                    event.accepted = true
+                    if (event.key === Qt.Key_Escape && event.modifiers === Qt.NoModifier) {
+                      root.stopRecordingShortcut()
+                      return
+                    }
+                    if ((event.key === Qt.Key_Backspace || event.key === Qt.Key_Delete) && event.modifiers === Qt.NoModifier) {
+                      shortcutField.text = ""
+                      root.validationError = ""
+                      root.stopRecordingShortcut()
+                      return
+                    }
+                    var captured = PromptModel.shortcutFromQtEvent(event.key, event.modifiers)
+                    if (captured === "") return
+                    if (captured === null) {
+                      root.validationError = root.strings.t("studio.validationShortcutModifier")
+                      return
+                    }
+                    shortcutField.text = PromptModel.formatShortcutDisplay(captured)
+                    root.validationError = ""
+                    root.stopRecordingShortcut()
+                  }
+                }
+              }
+
+              Button {
+                id: recordShortcutBtn
+                anchors.verticalCenter: parent.verticalCenter
+                focusable: true
+                selected: root.recordingShortcut
+                text: root.recordingShortcut
+                  ? root.strings.t("studio.shortcutRecording")
+                  : root.strings.t("studio.shortcutRecord")
+                foreground: root.foreground
+                accent: root.selectedText
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                onClicked: {
+                  if (root.recordingShortcut) root.stopRecordingShortcut()
+                  else root.startRecordingShortcut()
+                }
+              }
+
+              PanelActionButton {
+                id: clearShortcutBtn
+                visible: shortcutField.text.length > 0 && !root.recordingShortcut
+                anchors.verticalCenter: parent.verticalCenter
+                focusable: true
+                iconText: "✕"
+                tooltipText: root.strings.t("studio.shortcutClear")
+                foreground: Util.alpha(root.foreground, 0.55)
+                hoverColor: Commons.Color.urgent
+                fontFamily: root.fontFamily
+                onClicked: {
+                  shortcutField.text = ""
+                  root.validationError = ""
+                }
+              }
+            }
+          }
+
+          // Field 5: Prompt template (inline {var:a|b|c} syntax, Tab moves focus)
           Column {
             width: parent.width
             spacing: Style.spacing.xs
@@ -447,7 +622,7 @@ Item {
 
             Rectangle {
               width: parent.width
-              height: Style.space(148)
+              height: Style.space(116)
               radius: root.innerRadius
               color: Util.alpha(root.foreground, 0.06)
 
@@ -472,11 +647,12 @@ Item {
                       root.handleEscape()
                       event.accepted = true
                     } else if (event.key === Qt.Key_Tab) {
-                      if (root.systemExpanded) systemArea.forceActiveFocus()
-                      else saveButton.forceActiveFocus()
+                      var nextCtrl = templateArea.nextItemInFocusChain(true)
+                      if (nextCtrl) nextCtrl.forceActiveFocus(Qt.TabFocusReason)
                       event.accepted = true
                     } else if (event.key === Qt.Key_Backtab) {
-                      nameField.forceActiveFocus()
+                      var prevCtrl = templateArea.nextItemInFocusChain(false)
+                      if (prevCtrl) prevCtrl.forceActiveFocus(Qt.BacktabFocusReason)
                       event.accepted = true
                     } else if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
                       root.attemptSave()
@@ -497,23 +673,22 @@ Item {
             }
           }
 
-          // Field 5: Optional System instruction override (collapsed disclosure)
+          // Field 6: Optional System instruction override (keyboard-focusable disclosure)
           Column {
             width: parent.width
             spacing: Style.spacing.sm
 
-            PlainText {
+            Button {
+              id: systemDisclosureBtn
+              focusable: true
+              horizontalPadding: Style.spacing.sm
+              verticalPadding: Style.spacing.xxs
               text: (root.systemExpanded ? "▾ " : "▸ ") + root.strings.t("studio.systemDisclosure")
-              color: Util.alpha(root.foreground, 0.55)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.systemExpanded = !root.systemExpanded
-              }
+              foreground: Util.alpha(root.foreground, 0.72)
+              accent: root.selectedText
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.systemExpanded = !root.systemExpanded
             }
 
             Rectangle {
@@ -546,10 +721,12 @@ Item {
                       root.handleEscape()
                       event.accepted = true
                     } else if (event.key === Qt.Key_Tab) {
-                      saveButton.forceActiveFocus()
+                      var nextCtrl = systemArea.nextItemInFocusChain(true)
+                      if (nextCtrl) nextCtrl.forceActiveFocus(Qt.TabFocusReason)
                       event.accepted = true
                     } else if (event.key === Qt.Key_Backtab) {
-                      templateArea.forceActiveFocus()
+                      var prevCtrl = systemArea.nextItemInFocusChain(false)
+                      if (prevCtrl) prevCtrl.forceActiveFocus(Qt.BacktabFocusReason)
                       event.accepted = true
                     } else if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_S || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
                       root.attemptSave()
@@ -576,8 +753,9 @@ Item {
           anchors.right: studioBtns.left
           anchors.rightMargin: Style.spacing.lg
           anchors.verticalCenter: parent.verticalCenter
-          text: root.validationError || root.strings.t("studio.hintSave")
-          color: root.validationError ? Commons.Color.urgent : Util.alpha(root.foreground, 0.55)
+          readonly property string errorMsg: root.validationError || (root.service ? root.service.bindingsError : "")
+          text: errorMsg || root.strings.t("studio.hintSave")
+          color: errorMsg ? Commons.Color.urgent : Util.alpha(root.foreground, 0.55)
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
@@ -590,6 +768,8 @@ Item {
           spacing: Style.spacing.sm
 
           Button {
+            id: cancelButton
+            focusable: true
             text: root.strings.t("studio.cancel")
             foreground: root.foreground
             accent: root.selectedText

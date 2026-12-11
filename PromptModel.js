@@ -102,17 +102,187 @@ function previewTemplate(template) {
     .trim()
 }
 
+var MODIFIER_ORDER = ["SUPER", "CTRL", "ALT", "SHIFT"]
+var MODIFIER_ALIASES = {
+  "SUPER": "SUPER",
+  "META": "SUPER",
+  "WIN": "SUPER",
+  "MOD4": "SUPER",
+  "CTRL": "CTRL",
+  "CONTROL": "CTRL",
+  "ALT": "ALT",
+  "MOD1": "ALT",
+  "SHIFT": "SHIFT"
+}
+
+var NAMED_KEYS = {
+  "SPACE": "SPACE",
+  "RETURN": "RETURN",
+  "ENTER": "RETURN",
+  "TAB": "TAB",
+  "BACKSPACE": "BACKSPACE",
+  "DELETE": "DELETE",
+  "INSERT": "INSERT",
+  "HOME": "HOME",
+  "END": "END",
+  "PAGEUP": "PAGE_UP",
+  "PAGE_UP": "PAGE_UP",
+  "PAGEDOWN": "PAGE_DOWN",
+  "PAGE_DOWN": "PAGE_DOWN",
+  "UP": "UP",
+  "DOWN": "DOWN",
+  "LEFT": "LEFT",
+  "RIGHT": "RIGHT",
+  "MINUS": "MINUS",
+  "EQUAL": "EQUAL",
+  "BRACKETLEFT": "BRACKETLEFT",
+  "BRACKETRIGHT": "BRACKETRIGHT",
+  "SEMICOLON": "SEMICOLON",
+  "APOSTROPHE": "APOSTROPHE",
+  "COMMA": "COMMA",
+  "PERIOD": "PERIOD",
+  "SLASH": "SLASH",
+  "BACKSLASH": "BACKSLASH",
+  "GRAVE": "GRAVE"
+}
+
+// Normalize a shortcut string into canonical Hyprland Lua syntax ("SUPER + ALT + G").
+// Returns "" for empty input, or null if invalid (requires >= 1 modifier and 1 key).
+function normalizeShortcut(raw) {
+  var text = String(raw || "").trim()
+  if (!text) return ""
+  var parts = text.split("+")
+  var mods = {}
+  var keyToken = ""
+  for (var i = 0; i < parts.length; i++) {
+    var tok = parts[i].trim()
+    if (!tok) return null
+    var upper = tok.toUpperCase()
+    if (MODIFIER_ALIASES[upper]) {
+      mods[MODIFIER_ALIASES[upper]] = true
+      continue
+    }
+    if (keyToken) return null
+    if (NAMED_KEYS[upper]) {
+      keyToken = NAMED_KEYS[upper]
+    } else if (/^F([1-9]|1[0-2])$/.test(upper)) {
+      keyToken = upper
+    } else if (/^[A-Z0-9]$/.test(upper)) {
+      keyToken = upper
+    } else if (/^[A-Za-z0-9_]{2,24}$/.test(tok)) {
+      keyToken = tok
+    } else {
+      return null
+    }
+  }
+  var orderedMods = []
+  for (var m = 0; m < MODIFIER_ORDER.length; m++) {
+    if (mods[MODIFIER_ORDER[m]]) orderedMods.push(MODIFIER_ORDER[m])
+  }
+  if (orderedMods.length === 0 || !keyToken) return null
+  return orderedMods.join(" + ") + " + " + keyToken
+}
+
+// Format a canonical shortcut for compact display ("Super+Alt+G").
+function formatShortcutDisplay(shortcut) {
+  var norm = normalizeShortcut(shortcut)
+  if (!norm) return ""
+  var parts = norm.split(/\s*\+\s*/)
+  var labels = []
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i]
+    if (p === "SUPER") labels.push("Super")
+    else if (p === "CTRL") labels.push("Ctrl")
+    else if (p === "ALT") labels.push("Alt")
+    else if (p === "SHIFT") labels.push("Shift")
+    else if (p === "PAGE_UP") labels.push("PgUp")
+    else if (p === "PAGE_DOWN") labels.push("PgDn")
+    else if (p === "RETURN") labels.push("Enter")
+    else if (p === "BACKSPACE") labels.push("Bksp")
+    else if (p === "SPACE") labels.push("Space")
+    else if (p.length > 1 && /^[A-Z_]+$/.test(p)) {
+      labels.push(p.charAt(0) + p.slice(1).toLowerCase())
+    } else {
+      labels.push(p)
+    }
+  }
+  return labels.join("+")
+}
+
+// Convert a Qt.Key_* code + Qt modifiers bitmask into a canonical Hyprland shortcut.
+// Returns "" if the key is a bare modifier or unsupported, or null if no modifier is held.
+function shortcutFromQtEvent(qtKey, qtModifiers) {
+  // Ignore bare modifier presses.
+  if (qtKey === 0x01000020 || qtKey === 0x01000021 || qtKey === 0x01000022
+      || qtKey === 0x01000023 || qtKey === 0x01000024 || qtKey === 0x01000025
+      || qtKey === 0x01000026 || qtKey === 0x01001103) {
+    return ""
+  }
+
+  var mods = []
+  // Qt.MetaModifier = 0x10000000, ControlModifier = 0x04000000, AltModifier = 0x08000000, ShiftModifier = 0x02000000
+  if (qtModifiers & 0x10000000) mods.push("SUPER")
+  if (qtModifiers & 0x04000000) mods.push("CTRL")
+  if (qtModifiers & 0x08000000) mods.push("ALT")
+  if (qtModifiers & 0x02000000) mods.push("SHIFT")
+
+  var keyName = ""
+  if (qtKey >= 0x41 && qtKey <= 0x5a) {
+    keyName = String.fromCharCode(qtKey)
+  } else if (qtKey >= 0x30 && qtKey <= 0x39) {
+    keyName = String.fromCharCode(qtKey)
+  } else if (qtKey >= 0x01000030 && qtKey <= 0x0100003b) {
+    keyName = "F" + String(qtKey - 0x01000030 + 1)
+  } else {
+    var special = {
+      0x20: "SPACE",
+      0x01000004: "RETURN",
+      0x01000005: "RETURN",
+      0x01000001: "TAB",
+      0x01000003: "BACKSPACE",
+      0x01000007: "DELETE",
+      0x01000006: "INSERT",
+      0x01000010: "HOME",
+      0x01000011: "END",
+      0x01000016: "PAGE_UP",
+      0x01000017: "PAGE_DOWN",
+      0x01000012: "LEFT",
+      0x01000013: "UP",
+      0x01000014: "RIGHT",
+      0x01000015: "DOWN",
+      0x2d: "MINUS",
+      0x3d: "EQUAL",
+      0x5b: "BRACKETLEFT",
+      0x5d: "BRACKETRIGHT",
+      0x3b: "SEMICOLON",
+      0x27: "APOSTROPHE",
+      0x2c: "COMMA",
+      0x2e: "PERIOD",
+      0x2f: "SLASH",
+      0x5c: "BACKSLASH",
+      0x60: "GRAVE"
+    }
+    keyName = special[qtKey] || ""
+  }
+
+  if (!keyName) return ""
+  if (mods.length === 0) return null
+  return mods.join(" + ") + " + " + keyName
+}
+
 function normalizePrompt(raw) {
   if (!raw || typeof raw !== "object") return null
   var name = String(raw.name || "").trim()
   var template = String(raw.template || "")
   if (!name || !template.trim()) return null
+  var normShortcut = normalizeShortcut(raw.shortcut)
   return {
     id: String(raw.id || slugify(name)),
     name: name.slice(0, 80),
     icon: String(raw.icon || "󰭹").trim().slice(0, 8) || "󰭹",
     agent: String(raw.agent || "").trim().slice(0, 40),
     model: String(raw.model || "").trim().slice(0, 120),
+    shortcut: normShortcut || "",
     template: template.slice(0, 16000),
     system: String(raw.system || "").slice(0, 4000)
   }
@@ -225,8 +395,9 @@ function modelDisplayName(modelId, modelsList) {
 
 function hyprBindSnippet(prompt) {
   var id = prompt && prompt.id ? String(prompt.id) : "my-prompt"
-  var name = prompt && prompt.name ? String(prompt.name).replace(/"/g, '\\"') : "Prompt"
-  return 'o.bind("SUPER + ALT + <KEY>", "' + name + '", "omarchy-shell shell summon io.github.devmarkpro.quickprompt \'{\\"promptId\\":\\"' + id + '\\"}\'")'
+  var name = prompt && prompt.name ? String(prompt.name).replace(/\\/g, "\\\\").replace(/"/g, '\\"') : "Prompt"
+  var keys = (prompt && normalizeShortcut(prompt.shortcut)) || "SUPER + ALT + <KEY>"
+  return 'o.bind("' + keys + '", "' + name + '", "omarchy-shell shell summon io.github.devmarkpro.quickprompt \'{\\"promptId\\":\\"' + id + '\\"}\'")'
 }
 
 // Compute informative row subtitle (only shown when useful, never raw template syntax).

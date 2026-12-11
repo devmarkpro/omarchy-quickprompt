@@ -65,6 +65,16 @@ Item {
     return true
   }
 
+  Keys.onPressed: function(event) {
+    if (event.key === Qt.Key_Escape) {
+      root.handleEscape()
+      event.accepted = true
+    } else if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+      root.submit()
+      event.accepted = true
+    }
+  }
+
   Column {
     anchors.fill: parent
     spacing: root.contentSpacing
@@ -291,11 +301,20 @@ Item {
                   placeholderTextColor: Util.alpha(root.foreground, 0.55)
                   background: null
                   padding: 0
+                  activeFocusOnTab: true
                   Keys.onPressed: function(event) {
                     if (event.key === Qt.Key_Escape) {
                       root.backRequested()
                       event.accepted = true
-                    } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier)) {
+                    } else if (event.key === Qt.Key_Tab) {
+                      var nextCtrl = selectionArea.nextItemInFocusChain(true)
+                      if (nextCtrl) nextCtrl.forceActiveFocus(Qt.TabFocusReason)
+                      event.accepted = true
+                    } else if (event.key === Qt.Key_Backtab) {
+                      var prevCtrl = selectionArea.nextItemInFocusChain(false)
+                      if (prevCtrl) prevCtrl.forceActiveFocus(Qt.BacktabFocusReason)
+                      event.accepted = true
+                    } else if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
                       root.submit()
                       event.accepted = true
                     }
@@ -332,6 +351,8 @@ Item {
           spacing: Style.spacing.sm
 
           Button {
+            id: backBtn
+            focusable: true
             text: root.strings.t("input.back")
             foreground: root.foreground
             accent: root.selectedText
@@ -342,6 +363,7 @@ Item {
 
           Button {
             id: runBtn
+            focusable: true
             selected: true
             text: root.strings.t("picker.run")
             foreground: root.foreground

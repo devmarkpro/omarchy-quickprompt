@@ -63,6 +63,13 @@ Item {
       return
     }
 
+    // If the overlay is already open and a direct prompt shortcut fires, keep the
+    // previously captured window/selection instead of recapturing the overlay itself.
+    if (root.opened && root.pendingDirectPromptId) {
+      finishOpenAfterCapture()
+      return
+    }
+
     if (resolvedService) {
       resolvedService.captureContext()
     } else {
@@ -239,16 +246,28 @@ Item {
 
       // Main content stage (opacity-only 120ms crossfade between views, no scale shimmer)
       Item {
+        id: stage
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
         anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
 
+        Keys.onPressed: function(event) {
+          if (root.deleteConfirmOpen) return
+          if (event.key === Qt.Key_Escape) {
+            if (root.activeView === "studio") studioView.handleEscape()
+            else if (root.activeView === "input") inputView.handleEscape()
+            else if (root.activeView === "result") resultView.handleEscape()
+            else pickerView.handleEscape()
+            event.accepted = true
+          }
+        }
+
         PickerView {
           id: pickerView
           anchors.fill: parent
-          visible: opacity > 0
+          visible: root.activeView === "picker" || opacity > 0
           opacity: root.activeView === "picker" ? 1 : 0
           enabled: root.activeView === "picker" && !root.deleteConfirmOpen
           service: root.resolvedService
@@ -276,7 +295,7 @@ Item {
         InputView {
           id: inputView
           anchors.fill: parent
-          visible: opacity > 0
+          visible: root.activeView === "input" || opacity > 0
           opacity: root.activeView === "input" ? 1 : 0
           enabled: root.activeView === "input" && !root.deleteConfirmOpen
           service: root.resolvedService
@@ -304,7 +323,7 @@ Item {
         ResultView {
           id: resultView
           anchors.fill: parent
-          visible: opacity > 0
+          visible: root.activeView === "result" || opacity > 0
           opacity: root.activeView === "result" ? 1 : 0
           enabled: root.activeView === "result" && !root.deleteConfirmOpen
           service: root.resolvedService
@@ -328,7 +347,7 @@ Item {
         StudioView {
           id: studioView
           anchors.fill: parent
-          visible: opacity > 0
+          visible: root.activeView === "studio" || opacity > 0
           opacity: root.activeView === "studio" ? 1 : 0
           enabled: root.activeView === "studio" && !root.deleteConfirmOpen
           service: root.resolvedService

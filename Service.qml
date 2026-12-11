@@ -25,12 +25,15 @@ QtObject {
   readonly property string workerScript: pluginDir + "/worker/runner.py"
   readonly property string captureScript: pluginDir + "/worker/capture_context.py"
   readonly property string pasteScript: pluginDir + "/worker/paste_back.sh"
+  readonly property string syncBindingsScript: pluginDir + "/worker/sync_bindings.py"
 
   // Prompt store state
   property var prompts: []
   property string defaultSystem: "Return only the final result without preamble, explanations, or markdown code fences unless the prompt asks for them."
   property var lastChoices: ({})
   property bool storeLoaded: false
+  property string bindingsError: ""
+  property bool syncBindingsQueued: false
   property var fallbackStore: ({ version: 1, defaultSystem: defaultSystem, prompts: [], lastChoices: ({}) })
 
   // Agent & model discovery state
@@ -314,6 +317,37 @@ QtObject {
     prompts = storeObj.prompts || []
     lastChoices = storeObj.lastChoices || ({})
     storeLoaded = true
+    var hasShortcut = false
+    for (var i = 0; i < prompts.length; i++) {
+      if (prompts[i] && prompts[i].shortcut) {
+        hasShortcut = true
+        break
+      }
+    }
+    if (hasShortcut) syncHyprlandBindings()
+  }
+
+  function findPromptByShortcut(shortcut, excludeId) {
+    var norm = PromptModel.normalizeShortcut(shortcut)
+    if (!norm) return null
+    var skip = String(excludeId || "")
+    for (var i = 0; i < prompts.length; i++) {
+      var p = prompts[i]
+      if (!p || (skip && p.id === skip)) continue
+      if (PromptModel.normalizeShortcut(p.shortcut) === norm) return p
+    }
+    return null
+  }
+
+  function syncHyprlandBindings() {
+    var payload = JSON.stringify({ prompts: prompts })
+    if (syncBindingsProc.running) {
+      syncBindingsQueued = true
+      return
+    }
+    syncBindingsProc.payload = payload
+    syncBindingsProc.stdinEnabled = true
+    syncBindingsProc.running = true
   }
 
   function persistStore() {
@@ -371,6 +405,7 @@ QtObject {
     }
     prompts = existing
     persistStore()
+    syncHyprlandBindings()
     return normalized
   }
 
@@ -380,6 +415,7 @@ QtObject {
     if (next.length === prompts.length) return false
     prompts = next
     persistStore()
+    syncHyprlandBindings()
     return true
   }
 
@@ -504,6 +540,35 @@ QtObject {
         write(payload)
         payload = ""
         stdinEnabled = false
+      }
+    }
+  }
+
+  property Process syncBindingsProc: Process {
+    property string payload: ""
+    command: ["python3", root.syncBindingsScript]
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var res = JSON.parse(String(text || "{}"))
+          root.bindingsError = res.ok === false ? String(res.error || "Failed to reload Hyprland bindings") : ""
+        } catch (e) {
+          root.bindingsError = ""
+        }
+      }
+    }
+    onExited: {
+      if (root.syncBindingsQueued) {
+        root.syncBindingsQueued = false
+        root.syncHyprlandBindings()
       }
     }
   }

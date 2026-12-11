@@ -141,6 +141,18 @@ Item {
     runRequested(activePrompt, currentEnumOverrides(activePrompt))
   }
 
+  function digitFromKey(key) {
+    if (key >= Qt.Key_1 && key <= Qt.Key_9) return key - Qt.Key_1
+    return -1
+  }
+
+  function triggerRunIndex(idx) {
+    if (idx < 0 || idx >= filteredPrompts.length) return
+    selectedIndex = idx
+    cursorActive = true
+    triggerRun()
+  }
+
   function handleEscape() {
     if (anyEnumPopupOpen) {
       closeAllDropdowns()
@@ -171,6 +183,9 @@ Item {
       if (root.modalOpen) return
 
       var ctrl = !!(event.modifiers & Qt.ControlModifier)
+      var alt = !!(event.modifiers & Qt.AltModifier)
+      var shift = !!(event.modifiers & Qt.ShiftModifier)
+      var meta = !!(event.modifiers & Qt.MetaModifier)
 
       if (event.key === Qt.Key_Escape) {
         root.handleEscape()
@@ -178,6 +193,20 @@ Item {
         return
       }
       if (root.anyEnumPopupOpen) return
+
+      var digitIdx = root.digitFromKey(event.key)
+      if (digitIdx >= 0 && digitIdx < root.filteredPrompts.length) {
+        if ((alt || ctrl) && !meta) {
+          root.triggerRunIndex(digitIdx)
+          event.accepted = true
+          return
+        }
+        if (!alt && !ctrl && !shift && !meta && root.filterText.length === 0) {
+          root.triggerRunIndex(digitIdx)
+          event.accepted = true
+          return
+        }
+      }
 
       if (ctrl && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
         if (root.service) root.service.toggleContextSource()
@@ -340,6 +369,10 @@ Item {
               color: hasCursor ? root.selectedBackground : "transparent"
               borderSpec: hasCursor ? root.selectedBorderSpec : Border.none()
 
+              readonly property string shortcutLabel: PromptModel.formatShortcutDisplay(modelData.shortcut)
+              readonly property bool showHoverActions: row.hasCursor && rowHover.hovered && !root.modalOpen
+              readonly property bool showRowKeys: !showHoverActions && (index < 9 || shortcutLabel.length > 0)
+
               HoverHandler { id: rowHover }
 
               Row {
@@ -347,7 +380,9 @@ Item {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: (row.hasCursor && rowHover.hovered) ? Style.space(62) : Style.space(10)
+                anchors.rightMargin: row.showHoverActions
+                  ? Style.space(62)
+                  : (row.showRowKeys ? (rowKeys.implicitWidth + Style.space(18)) : Style.space(10))
                 spacing: Style.space(10)
 
                 PlainText {
@@ -402,9 +437,39 @@ Item {
                 }
               }
 
+              // Quiet global shortcut + 1-9 quick key badges (yield to hover actions)
+              Row {
+                id: rowKeys
+                visible: row.showRowKeys
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(8)
+
+                PlainText {
+                  visible: row.shortcutLabel.length > 0
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: row.shortcutLabel
+                  color: row.hasCursor ? Util.alpha(root.selectedText, 0.72) : Util.alpha(root.foreground, 0.55)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                PlainText {
+                  visible: row.index < 9
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: String(row.index + 1)
+                  color: row.hasCursor ? Util.alpha(root.selectedText, 0.65) : Util.alpha(root.foreground, 0.42)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  width: Style.space(12)
+                  horizontalAlignment: Text.AlignRight
+                }
+              }
+
               // Hover-only actions on selected row tinted with selectedText (Clipboard pattern)
               Row {
-                visible: row.hasCursor && rowHover.hovered && !root.modalOpen
+                visible: row.showHoverActions
                 anchors.right: parent.right
                 anchors.rightMargin: Style.space(6)
                 anchors.verticalCenter: parent.verticalCenter
@@ -521,7 +586,11 @@ Item {
                   PlainText {
                     anchors.verticalCenter: parent.verticalCenter
                     width: parent.width - Style.space(22)
-                    text: parent.agentName + " · " + parent.modelLabel
+                    text: {
+                      var base = parent.agentName + " · " + parent.modelLabel
+                      var sc = root.activePrompt ? PromptModel.formatShortcutDisplay(root.activePrompt.shortcut) : ""
+                      return sc ? (base + " · " + sc) : base
+                    }
                     color: Util.alpha(root.foreground, 0.72)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -601,7 +670,10 @@ Item {
                           if (root.service && root.activePrompt) {
                             root.service.setLastChoice(root.activePrompt.id, enumSlot.modelData.key, val)
                           }
-                          if (enumSlot.index === 0 && root.activeParsed.enums.length === 1 && root.activeParsed.texts.length === 0) {
+                          if (enumSlot.index + 1 < enumRepeater.count) {
+                            var nextEnum = enumRepeater.itemAt(enumSlot.index + 1)
+                            if (nextEnum) Qt.callLater(function() { nextEnum.open() })
+                          } else if (root.activeParsed.texts.length === 0) {
                             Qt.callLater(function() { root.triggerRun() })
                           } else {
                             root.focusFilter()
@@ -720,6 +792,11 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 text: {
                   var hints = [root.strings.t("picker.hintRun")]
+                  if (root.filteredPrompts.length > 0) {
+                    hints.push(root.filterText.length > 0
+                      ? root.strings.t("picker.hintQuickRunFiltered")
+                      : root.strings.t("picker.hintQuickRun"))
+                  }
                   if (root.primaryEnum) hints.push(root.strings.t("picker.hintPick").arg(root.primaryEnum.label))
                   hints.push(root.strings.t("picker.hintEdit"))
                   return hints.join("   ")

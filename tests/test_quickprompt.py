@@ -6,30 +6,49 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 RUNNER_PATH = PLUGIN_DIR / "worker" / "runner.py"
+SYNC_BINDINGS_PATH = PLUGIN_DIR / "worker" / "sync_bindings.py"
 MODEL_JS_PATH = PLUGIN_DIR / "PromptModel.js"
+MARKDOWN_JS_PATH = PLUGIN_DIR / "Markdown.js"
 DEFAULTS_PATH = PLUGIN_DIR / "defaults" / "prompts.json"
 I18N_PATH = PLUGIN_DIR / "i18n" / "en.json"
 
 
-def load_runner_module():
-    spec = importlib.util.spec_from_file_location("prompt_runner_worker", RUNNER_PATH)
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-def run_prompt_model_js(expr: str):
+def load_runner_module():
+    return load_module("prompt_runner_worker", RUNNER_PATH)
+
+
+def load_sync_bindings_module():
+    return load_module("prompt_sync_bindings", SYNC_BINDINGS_PATH)
+
+
+def run_js_file(path: Path, expr: str):
     # Strip QML `.pragma library` directive and evaluate in Node.
-    src = MODEL_JS_PATH.read_text(encoding="utf-8").replace(".pragma library", "")
+    src = path.read_text(encoding="utf-8").replace(".pragma library", "")
     script = f"{src}\nconsole.log(JSON.stringify(({expr})));\n"
     res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
     return json.loads(res.stdout)
+
+
+def run_prompt_model_js(expr: str):
+    return run_js_file(MODEL_JS_PATH, expr)
+
+
+def run_markdown_js(expr: str):
+    return run_js_file(MARKDOWN_JS_PATH, expr)
 
 
 class WorkerTests(unittest.TestCase):
@@ -123,13 +142,154 @@ class PromptModelJsTests(unittest.TestCase):
         self.assertEqual(matched[0]["id"], "translate")
 
     def test_no_raw_autotext_in_plugin_qml(self) -> None:
-        # Regression check: every QML Text element outside PlainText.qml and SectionLabel.qml
-        # must either use PlainText/SectionLabel or declare textFormat: Text.PlainText.
+        # Regression check: every QML Text element outside PlainText.qml, SectionLabel.qml,
+        # and SafeMarkdownText.qml must use PlainText/SectionLabel/SafeMarkdownText.
         for qml in PLUGIN_DIR.glob("*.qml"):
-            if qml.name in ("PlainText.qml", "SectionLabel.qml"):
+            if qml.name in ("PlainText.qml", "SectionLabel.qml", "SafeMarkdownText.qml"):
                 continue
             text = qml.read_text(encoding="utf-8")
             self.assertNotRegex(text, r"\bText\s*\{", f"Raw Text element found in {qml.name}; use PlainText")
+
+        safe_md = (PLUGIN_DIR / "SafeMarkdownText.qml").read_text(encoding="utf-8")
+        self.assertIn("textFormat: Text.StyledText", safe_md)
+        self.assertIn("Markdown.renderInlineHtml(", safe_md)
+
+    def test_shortcut_normalization_and_display(self) -> None:
+        self.assertEqual(run_prompt_model_js('normalizeShortcut("meta + alt + g")'), "SUPER + ALT + G")
+        self.assertEqual(run_prompt_model_js('normalizeShortcut("Shift+Control+Enter")'), "CTRL + SHIFT + RETURN")
+        self.assertEqual(run_prompt_model_js('normalizeShortcut("")'), "")
+        self.assertIsNone(run_prompt_model_js('normalizeShortcut("G")'))
+        self.assertIsNone(run_prompt_model_js('normalizeShortcut("SUPER + G\\"; os.execute(\\"id\\")")'))
+        self.assertEqual(run_prompt_model_js('formatShortcutDisplay("SUPER + ALT + G")'), "Super+Alt+G")
+        self.assertEqual(run_prompt_model_js('formatShortcutDisplay("CTRL + SHIFT + RETURN")'), "Ctrl+Shift+Enter")
+
+    def test_shortcut_from_qt_event(self) -> None:
+        # Qt.Key_G = 0x47, MetaModifier | AltModifier = 0x18000000
+        self.assertEqual(run_prompt_model_js("shortcutFromQtEvent(0x47, 0x18000000)"), "SUPER + ALT + G")
+        # Bare Shift modifier key
+        self.assertEqual(run_prompt_model_js("shortcutFromQtEvent(0x01000020, 0x02000000)"), "")
+        # Unmodified G rejected
+        self.assertIsNone(run_prompt_model_js("shortcutFromQtEvent(0x47, 0)"))
+
+    def test_hypr_bind_snippet_uses_prompt_shortcut(self) -> None:
+        snippet = run_prompt_model_js(
+            'hyprBindSnippet({id: "fix-grammar", name: "Fix \\"Grammar\\"", shortcut: "super+alt+g"})'
+        )
+        self.assertIn('o.bind("SUPER + ALT + G", "Fix \\"Grammar\\""', snippet)
+        self.assertIn('\\"promptId\\":\\"fix-grammar\\"', snippet)
+
+
+class SyncBindingsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sync = load_sync_bindings_module()
+
+    def test_render_bindings_lua_escapes_and_deduplicates(self) -> None:
+        prompts = [
+            {"id": "fix-grammar", "name": 'Fix "Grammar"\nNow', "shortcut": "super+alt+g"},
+            {"id": "dup", "name": "Duplicate", "shortcut": "SUPER + ALT + G"},
+            {"id": "bad id!", "name": "Bad", "shortcut": "SUPER + ALT + B"},
+            {"id": "no-key", "name": "No Key", "shortcut": ""},
+        ]
+        lua, count = self.sync.render_bindings_lua(prompts)
+        self.assertEqual(count, 1)
+        self.assertIn('o.bind("SUPER + ALT + G", "QuickPrompt: Fix \\"Grammar\\" Now"', lua)
+        self.assertNotIn("Duplicate", lua)
+        self.assertNotIn("Bad", lua)
+
+    def test_sync_bindings_writes_managed_file_and_idempotent_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            hypr_file = cfg / "hypr" / "bindings.lua"
+            hypr_file.parent.mkdir(parents=True)
+            hypr_file.write_text("-- existing\n", encoding="utf-8")
+
+            # No shortcuts: does not modify ~/.config/hypr/bindings.lua
+            res_empty = self.sync.sync_bindings(
+                [{"id": "translate", "name": "Translate", "shortcut": ""}],
+                cfg_root=cfg,
+                reload_hyprland=False,
+            )
+            self.assertTrue(res_empty["ok"])
+            self.assertEqual(res_empty["count"], 0)
+            self.assertEqual(hypr_file.read_text(encoding="utf-8"), "-- existing\n")
+
+            # Adding a shortcut writes managed bindings.lua and appends guarded hook once
+            res = self.sync.sync_bindings(
+                [{"id": "fix-grammar", "name": "Fix Grammar", "shortcut": "Super+Alt+G"}],
+                cfg_root=cfg,
+                reload_hyprland=False,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["count"], 1)
+            managed = cfg / "omarchy" / "quickprompt" / "bindings.lua"
+            self.assertTrue(managed.is_file())
+            self.assertIn('o.bind("SUPER + ALT + G"', managed.read_text(encoding="utf-8"))
+
+            # Second sync must not duplicate the dofile hook
+            self.sync.sync_bindings(
+                [{"id": "fix-grammar", "name": "Fix Grammar", "shortcut": "Super+Alt+G"}],
+                cfg_root=cfg,
+                reload_hyprland=False,
+            )
+            hypr_text = hypr_file.read_text(encoding="utf-8")
+            self.assertEqual(hypr_text.count("/omarchy/quickprompt/bindings.lua"), 1)
+
+
+class MarkdownJsTests(unittest.TestCase):
+    def test_parse_blocks_handles_markdown_and_streaming_fences(self) -> None:
+        sample = (
+            "# Title\n\n"
+            "Intro with **bold** and `code`.\n\n"
+            "- Item one\n"
+            "- Item two\n\n"
+            "> A quote\n\n"
+            "```python\n"
+            "def hi():\n"
+            "    return 1\n"
+        )
+        blocks = run_markdown_js(f"parseBlocks({json.dumps(sample)})")
+        kinds = [b["type"] for b in blocks]
+        self.assertEqual(kinds, ["heading", "paragraph", "list", "blockquote", "code"])
+        self.assertEqual(blocks[0]["level"], 1)
+        self.assertEqual(blocks[4]["lang"], "python")
+        self.assertIn("return 1", blocks[4]["text"])
+
+    def test_render_inline_html_escapes_untrusted_markup_and_images(self) -> None:
+        payload = (
+            '<img src="https://example.invalid/tracker">'
+            "<script>alert(1)</script> "
+            "![px](https://example.invalid/px.png) "
+            "**bold** and `**literal**` and snake_case_var"
+        )
+        html = run_markdown_js(f'renderInlineHtml({json.dumps(payload)}, "#7aa2f7", "#7aa2f7", "monospace")')
+        self.assertNotIn("<img", html.lower())
+        self.assertNotIn("<script", html.lower())
+        self.assertNotIn("<a ", html.lower())
+        self.assertIn("&lt;img src=&quot;https://example.invalid/tracker&quot;&gt;", html)
+        self.assertIn("<b>bold</b>", html)
+        self.assertIn('<font face="monospace" color="#7aa2f7">**literal**</font>', html)
+        self.assertIn("snake_case_var", html)
+
+    def test_to_plain_text_strips_markdown_cleanly(self) -> None:
+        sample = (
+            "## Summary\n\n"
+            "Use **bold**, *italic*, ~~old~~, and `snake_case_id`.\n\n"
+            "> Quoted line\n\n"
+            "```sh\n"
+            "echo hi\n"
+            "```\n\n"
+            "See [Omarchy](https://omarchy.org) now."
+        )
+        plain = run_markdown_js(f"toPlainText({json.dumps(sample)})")
+        self.assertEqual(
+            plain,
+            "Summary\n\n"
+            "Use bold, italic, old, and snake_case_id.\n\n"
+            "Quoted line\n\n"
+            "echo hi\n\n"
+            "See Omarchy (https://omarchy.org) now.",
+        )
 
 
 if __name__ == "__main__":

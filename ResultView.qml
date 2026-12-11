@@ -3,6 +3,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "PromptModel.js" as PromptModel
+import "Markdown.js" as Markdown
 
 Item {
   id: root
@@ -77,9 +78,146 @@ Item {
     service.pasteResult(out, true, "", "")
   }
 
+  function executeCopyPlain() {
+    if (!hasResult || !service) return
+    var plain = Markdown.toPlainText(resultText)
+    var out = cleanOutputForCopy(plain || resultText)
+    closeRequested()
+    service.pasteResult(out, true, "", "")
+  }
+
   function executePrimary() {
     if (safeToPaste) executePaste()
     else executeCopy()
+  }
+
+  function focusableControls() {
+    var list = []
+    if (refineField.visible && refineField.enabled) list.push(refineField)
+    if (stopBtn.visible && stopBtn.enabled) list.push(stopBtn)
+    if (retryBtn.visible && retryBtn.enabled) list.push(retryBtn)
+    if (copyPlainBtn.visible && copyPlainBtn.enabled) list.push(copyPlainBtn)
+    if (copyMdBtn.visible && copyMdBtn.enabled) list.push(copyMdBtn)
+    if (primaryBtn.visible && primaryBtn.enabled) list.push(primaryBtn)
+    if (origToggleBtn.visible && origToggleBtn.enabled) list.push(origToggleBtn)
+    return list
+  }
+
+  function focusableActionButtons() {
+    var list = []
+    if (stopBtn.visible && stopBtn.enabled) list.push(stopBtn)
+    if (retryBtn.visible && retryBtn.enabled) list.push(retryBtn)
+    if (copyPlainBtn.visible && copyPlainBtn.enabled) list.push(copyPlainBtn)
+    if (copyMdBtn.visible && copyMdBtn.enabled) list.push(copyMdBtn)
+    if (primaryBtn.visible && primaryBtn.enabled) list.push(primaryBtn)
+    return list
+  }
+
+  function cycleFocus(delta) {
+    var list = focusableControls()
+    if (list.length === 0) return false
+    var current = -1
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].activeFocus) {
+        current = i
+        break
+      }
+    }
+    var nextIdx = current === -1
+      ? (delta > 0 ? 0 : list.length - 1)
+      : (current + delta + list.length) % list.length
+    list[nextIdx].forceActiveFocus()
+    return true
+  }
+
+  function cycleActionButton(delta) {
+    var list = focusableActionButtons()
+    if (list.length === 0) return false
+    var current = -1
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].activeFocus) {
+        current = i
+        break
+      }
+    }
+    if (current === -1) return false
+    var nextIdx = (current + delta + list.length) % list.length
+    list[nextIdx].forceActiveFocus()
+    return true
+  }
+
+  function handleSharedKey(event, inRefineField) {
+    var ctrl = !!(event.modifiers & Qt.ControlModifier)
+    var shift = !!(event.modifiers & Qt.ShiftModifier)
+
+    if (event.key === Qt.Key_Escape) {
+      root.handleEscape()
+      event.accepted = true
+      return true
+    }
+    if (event.key === Qt.Key_Tab) {
+      root.cycleFocus(1)
+      event.accepted = true
+      return true
+    }
+    if (event.key === Qt.Key_Backtab) {
+      root.cycleFocus(-1)
+      event.accepted = true
+      return true
+    }
+    if (ctrl && shift && event.key === Qt.Key_C && root.hasResult) {
+      root.executeCopyPlain()
+      event.accepted = true
+      return true
+    }
+    if (ctrl && event.key === Qt.Key_C && root.hasResult && (!inRefineField || refineField.selectedText.length === 0)) {
+      root.executeCopy()
+      event.accepted = true
+      return true
+    }
+    if (ctrl && event.key === Qt.Key_R && !root.isRunning) {
+      if (root.service) root.service.regenerate()
+      event.accepted = true
+      return true
+    }
+    if (ctrl && event.key === Qt.Key_O && root.hasOriginal) {
+      root.originalExpanded = !root.originalExpanded
+      event.accepted = true
+      return true
+    }
+    if (event.key === Qt.Key_PageUp) {
+      root.scrollCanvas(-resultFlick.height * 0.85)
+      event.accepted = true
+      return true
+    }
+    if (event.key === Qt.Key_PageDown) {
+      root.scrollCanvas(resultFlick.height * 0.85)
+      event.accepted = true
+      return true
+    }
+    if (!inRefineField || refineField.text.length === 0) {
+      if (event.key === Qt.Key_Up) {
+        root.scrollCanvas(-Style.font.subtitle * 3)
+        event.accepted = true
+        return true
+      }
+      if (event.key === Qt.Key_Down) {
+        root.scrollCanvas(Style.font.subtitle * 3)
+        event.accepted = true
+        return true
+      }
+    }
+    if (!inRefineField) {
+      if (event.key === Qt.Key_Left && root.cycleActionButton(-1)) {
+        event.accepted = true
+        return true
+      }
+      if (event.key === Qt.Key_Right && root.cycleActionButton(1)) {
+        event.accepted = true
+        return true
+      }
+    }
+    return false
   }
 
   function submitRefineOrPrimary() {
@@ -137,34 +275,9 @@ Item {
     focus: true
 
     Keys.onPressed: function(event) {
-      var ctrl = !!(event.modifiers & Qt.ControlModifier)
+      if (root.handleSharedKey(event, false)) return
       var shift = !!(event.modifiers & Qt.ShiftModifier)
-
-      if (event.key === Qt.Key_Escape) {
-        root.handleEscape()
-        event.accepted = true
-      } else if (event.key === Qt.Key_Up) {
-        root.scrollCanvas(-Style.font.subtitle * 3)
-        event.accepted = true
-      } else if (event.key === Qt.Key_Down) {
-        root.scrollCanvas(Style.font.subtitle * 3)
-        event.accepted = true
-      } else if (event.key === Qt.Key_PageUp) {
-        root.scrollCanvas(-resultFlick.height * 0.85)
-        event.accepted = true
-      } else if (event.key === Qt.Key_PageDown) {
-        root.scrollCanvas(resultFlick.height * 0.85)
-        event.accepted = true
-      } else if (ctrl && event.key === Qt.Key_O && root.hasOriginal) {
-        root.originalExpanded = !root.originalExpanded
-        event.accepted = true
-      } else if (ctrl && event.key === Qt.Key_R && !root.isRunning) {
-        if (root.service) root.service.regenerate()
-        event.accepted = true
-      } else if (ctrl && event.key === Qt.Key_C && root.hasResult) {
-        root.executeCopy()
-        event.accepted = true
-      } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !root.isRunning && root.hasResult) {
+      if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && !root.isRunning && root.hasResult) {
         if (shift) root.executeCopy()
         else root.executePrimary()
         event.accepted = true
@@ -287,27 +400,23 @@ Item {
         anchors.top: parent.top
         spacing: Style.spacing.sm
 
-        Item {
-          width: origToggleLabel.implicitWidth
-          height: origToggleLabel.implicitHeight
-
-          PlainText {
-            id: origToggleLabel
-            text: (root.originalExpanded ? "▾ " : "▸ ")
-              + root.strings.t("result.original") + " · "
-              + root.strings.tn("context.chars", root.originalText.length)
-                .arg(Commons.I18n.formatNumber(root.originalText.length))
-            color: Util.alpha(root.foreground, 0.55)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
-
-          MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.originalExpanded = !root.originalExpanded
-          }
+        Button {
+          id: origToggleBtn
+          visible: root.hasOriginal
+          focusable: true
+          horizontalPadding: Style.spacing.sm
+          verticalPadding: Style.spacing.xxs
+          text: (root.originalExpanded ? "▾ " : "▸ ")
+            + root.strings.t("result.original") + " · "
+            + root.strings.tn("context.chars", root.originalText.length)
+              .arg(Commons.I18n.formatNumber(root.originalText.length))
+          foreground: Util.alpha(root.foreground, 0.72)
+          accent: root.selectedText
+          fontFamily: root.fontFamily
+          fontSize: Style.font.caption
+          onClicked: root.originalExpanded = !root.originalExpanded
+          Keys.priority: Keys.BeforeItem
+          Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
         }
 
         Rectangle {
@@ -379,16 +488,16 @@ Item {
             font.pixelSize: Style.font.subtitle
           }
 
-          // Streaming / final output (non-selectable in v1 so Ctrl+C is unambiguous)
-          PlainText {
+          // Streaming / final Markdown output (safe escaped StyledText + code/quote/list blocks)
+          MarkdownView {
             visible: root.hasResult
             width: parent.width
-            text: root.resultText
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.subtitle
-            wrapMode: Text.Wrap
-            lineHeight: 1.45
+            sourceText: root.resultText
+            foreground: root.foreground
+            border: root.border
+            accent: root.selectedText
+            fontFamily: root.fontFamily
+            innerRadius: root.innerRadius
           }
 
           // Cancelled note
@@ -477,36 +586,11 @@ Item {
                 root.safeToPaste ? root.strings.t("result.paste").toLowerCase() : root.strings.t("result.copy").toLowerCase()
               )
           Keys.onPressed: function(event) {
-            var ctrl = !!(event.modifiers & Qt.ControlModifier)
+            if (root.handleSharedKey(event, true)) return
             var shift = !!(event.modifiers & Qt.ShiftModifier)
-
-            if (event.key === Qt.Key_Escape) {
-              root.handleEscape()
-              event.accepted = true
-            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
               if (shift) root.executeCopy()
               else root.submitRefineOrPrimary()
-              event.accepted = true
-            } else if (ctrl && event.key === Qt.Key_C && refineField.selectedText.length === 0) {
-              root.executeCopy()
-              event.accepted = true
-            } else if (ctrl && event.key === Qt.Key_R) {
-              if (root.service) root.service.regenerate()
-              event.accepted = true
-            } else if (ctrl && event.key === Qt.Key_O && root.hasOriginal) {
-              root.originalExpanded = !root.originalExpanded
-              event.accepted = true
-            } else if (event.key === Qt.Key_Up && refineField.text.length === 0) {
-              root.scrollCanvas(-Style.font.subtitle * 3)
-              event.accepted = true
-            } else if (event.key === Qt.Key_Down && refineField.text.length === 0) {
-              root.scrollCanvas(Style.font.subtitle * 3)
-              event.accepted = true
-            } else if (event.key === Qt.Key_PageUp) {
-              root.scrollCanvas(-resultFlick.height * 0.85)
-              event.accepted = true
-            } else if (event.key === Qt.Key_PageDown) {
-              root.scrollCanvas(resultFlick.height * 0.85)
               event.accepted = true
             }
           }
@@ -527,8 +611,9 @@ Item {
               var hints = []
               if (root.hasResult) {
                 hints.push(root.safeToPaste ? root.strings.t("result.hintPaste") : root.strings.t("result.hintCopyPrimary"))
-                if (root.safeToPaste) hints.push(root.strings.t("result.hintCopy"))
+                hints.push(root.strings.t("result.hintCopyPlain"))
               }
+              hints.push(root.strings.t("result.hintTabActions"))
               hints.push(root.strings.t("result.hintRegenerate"))
               if (root.hasOriginal) hints.push(root.strings.t("result.hintCompare"))
               return hints.join("   ")
@@ -548,16 +633,21 @@ Item {
             Button {
               id: stopBtn
               visible: root.isRunning
+              focusable: true
               text: root.strings.t("result.stop")
               foreground: root.foreground
               accent: Commons.Color.urgent
               fontFamily: root.fontFamily
               fontSize: Style.font.bodySmall
               onClicked: if (root.service) root.service.cancelRun()
+              Keys.priority: Keys.BeforeItem
+              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
             }
 
             Button {
+              id: retryBtn
               visible: !root.isRunning
+              focusable: true
               iconText: "󰑐"
               text: root.strings.t("result.retry")
               foreground: root.foreground
@@ -566,32 +656,60 @@ Item {
               fontSize: Style.font.bodySmall
               iconSize: Style.font.bodySmall
               onClicked: if (root.service) root.service.regenerate()
+              Keys.priority: Keys.BeforeItem
+              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
             }
 
             Button {
+              id: copyPlainBtn
+              visible: !root.isRunning && root.hasResult
+              focusable: true
+              iconText: "󰦨"
+              text: root.strings.t("result.copyPlain")
+              tooltipText: root.strings.t("result.copyPlainTooltip")
+              foreground: root.foreground
+              accent: root.selectedText
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              iconSize: Style.font.bodySmall
+              onClicked: root.executeCopyPlain()
+              Keys.priority: Keys.BeforeItem
+              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
+            }
+
+            Button {
+              id: copyMdBtn
               visible: !root.isRunning && root.hasResult && root.safeToPaste
+              focusable: true
               iconText: "󰆏"
               text: root.strings.t("result.copy")
+              tooltipText: root.strings.t("result.copyTooltip")
               foreground: root.foreground
               accent: root.selectedText
               fontFamily: root.fontFamily
               fontSize: Style.font.bodySmall
               iconSize: Style.font.bodySmall
               onClicked: root.executeCopy()
+              Keys.priority: Keys.BeforeItem
+              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
             }
 
             Button {
               id: primaryBtn
               visible: !root.isRunning && root.hasResult
+              focusable: true
               selected: true
               iconText: root.safeToPaste ? "󰆒" : "󰆏"
               text: root.safeToPaste ? root.strings.t("result.paste") : root.strings.t("result.copy")
+              tooltipText: root.safeToPaste ? "" : root.strings.t("result.copyTooltip")
               foreground: root.foreground
               accent: root.selectedText
               fontFamily: root.fontFamily
               fontSize: Style.font.bodySmall
               iconSize: Style.font.bodySmall
               onClicked: root.executePrimary()
+              Keys.priority: Keys.BeforeItem
+              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
             }
           }
         }
