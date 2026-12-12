@@ -34,9 +34,12 @@ Item {
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
   property int contentMargin: Style.spacing.panelPadding
-  // Exact same footprint as omarchy.clipboard (875x600) so overlays feel like one system.
-  property int cardWidth: Math.min(Style.space(875), panel.width - Style.gapsOut * 2)
-  property int cardHeight: Math.min(Style.space(600), panel.height - Style.gapsOut * 2)
+
+  // Compact Raycast command-bar footprint (740x480) for picker/input, expanding
+  // smoothly to 760x560 when streaming answers or editing prompts.
+  readonly property bool expandedMode: activeView === "result" || activeView === "studio"
+  property int cardWidth: Math.min(Style.space(expandedMode ? 760 : 740), panel.width - Style.gapsOut * 2)
+  property int cardHeight: Math.min(Style.space(expandedMode ? 560 : 480), panel.height - Style.gapsOut * 2)
 
   readonly property var resolvedService: service
     || (shell && typeof shell.serviceFor === "function" ? shell.serviceFor("io.github.devmarkpro.quickprompt") : null)
@@ -71,6 +74,7 @@ Item {
     }
 
     if (resolvedService) {
+      resolvedService.prewarmDefault()
       resolvedService.captureContext()
     } else {
       finishOpenAfterCapture()
@@ -205,7 +209,16 @@ Item {
       anchors.centerIn: parent
       color: root.background
       borderSpec: root.borderSpec
-      padding: root.contentMargin
+      padding: 0
+
+      Behavior on width {
+        enabled: !Style.reduceMotion
+        NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+      }
+      Behavior on height {
+        enabled: !Style.reduceMotion
+        NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+      }
 
       MouseArea { anchors.fill: parent; onClicked: {} }
 
@@ -244,7 +257,7 @@ Item {
         }
       }
 
-      // Main content stage (opacity-only 120ms crossfade between views, no scale shimmer)
+      // Main content stage (opacity-only 120ms crossfade between views)
       Item {
         id: stage
         anchors.fill: parent
@@ -295,6 +308,7 @@ Item {
         InputView {
           id: inputView
           anchors.fill: parent
+          anchors.margins: root.contentMargin
           visible: root.activeView === "input" || opacity > 0
           opacity: root.activeView === "input" ? 1 : 0
           enabled: root.activeView === "input" && !root.deleteConfirmOpen
@@ -331,6 +345,7 @@ Item {
           background: root.background
           foreground: root.foreground
           border: root.border
+          selectedBackground: root.selectedBackground
           selectedText: root.selectedText
           fontFamily: root.fontFamily
           onBackRequested: {
@@ -347,6 +362,7 @@ Item {
         StudioView {
           id: studioView
           anchors.fill: parent
+          anchors.margins: root.contentMargin
           visible: root.activeView === "studio" || opacity > 0
           opacity: root.activeView === "studio" ? 1 : 0
           enabled: root.activeView === "studio" && !root.deleteConfirmOpen

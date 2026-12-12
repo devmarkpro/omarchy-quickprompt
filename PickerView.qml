@@ -4,6 +4,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "PromptModel.js" as PromptModel
 
+// Raycast-style single-column AI Commands palette.
 Item {
   id: root
 
@@ -17,16 +18,15 @@ Item {
   property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border", Commons.Color.menu.selectedBorder, 0)
   property string fontFamily: Style.font.menuFamily
   property int cornerRadius: Style.cornerRadius
-  property int innerRadius: Math.min(Style.cornerRadius, Style.space(6))
-  property int contentMargin: Style.spacing.panelPadding
-  property int headerHeight: Math.max(Style.space(34), Style.font.title + Style.spacing.controlPaddingY * 2)
-  property int contentSpacing: Style.spacing.md
+  property int innerRadius: Math.min(Style.cornerRadius, Style.space(7))
   property bool modalOpen: false
 
   property string filterText: ""
   property int selectedIndex: 0
   property bool cursorActive: true
   property var filteredPrompts: []
+  // Collapsible bottom peek drawer: "", "context" (^O), or "template" (^I)
+  property string peekMode: ""
 
   signal runRequested(var promptObj, var enumOverrides)
   signal newRequested()
@@ -50,6 +50,22 @@ Item {
     }
     return false
   }
+  readonly property string ctxSource: service ? service.effectiveContextSource : "empty"
+  readonly property string ctxText: service ? service.effectiveContextText : ""
+  readonly property bool canSwapContext: !!(service && service.capturedPrimary.length > 0 && service.capturedClipboard.length > 0)
+
+  readonly property string activeAgentId: (service && activePrompt)
+    ? service.resolvedAgentFor(activePrompt)
+    : (service ? service.defaultAgent : "")
+  readonly property string activeAgentName: PromptModel.agentDisplayName(
+    activeAgentId,
+    service ? service.installedAgents : []
+  )
+  readonly property string activeModelLabel: {
+    if (!activePrompt || !activePrompt.model) return strings.t("picker.modelDefault")
+    var list = service ? service.modelsFor(activeAgentId) : []
+    return PromptModel.modelDisplayName(activePrompt.model, list)
+  }
 
   onFilterTextChanged: {
     if (filterInput.text !== filterText) filterInput.text = filterText
@@ -59,6 +75,9 @@ Item {
   function reset(keepSelectionId) {
     filterText = ""
     cursorActive = true
+    peekMode = ""
+    actionPopover.close()
+    closeAllDropdowns()
     pointerGate.reset()
     rebuildFiltered(keepSelectionId)
     focusFilter()
@@ -98,6 +117,27 @@ Item {
     return overrides
   }
 
+  function rowSummaryText(promptObj) {
+    if (!promptObj) return ""
+    var parsed = PromptModel.parsePlaceholders(promptObj.template)
+    if (parsed.enums && parsed.enums.length > 0) {
+      var ph = parsed.enums[0]
+      var val = service ? service.lastChoiceFor(promptObj.id, ph.key, ph.defaultValue) : ph.defaultValue
+      return ph.label + ": " + val
+    }
+    if (parsed.texts && parsed.texts.length > 0) {
+      return strings.t("picker.asksFor").arg(parsed.texts[0].label.toLowerCase())
+    }
+    return PromptModel.firstLineSnippet(PromptModel.previewTemplate(promptObj.template), 64)
+  }
+
+  function rowModelBadge(promptObj) {
+    if (!promptObj || !promptObj.model) return ""
+    var aId = service ? service.resolvedAgentFor(promptObj) : ""
+    var list = service ? service.modelsFor(aId) : []
+    return PromptModel.modelDisplayName(promptObj.model, list)
+  }
+
   function rebuildFiltered(preserveId) {
     var all = (service && Array.isArray(service.prompts)) ? service.prompts : []
     var prevId = preserveId || (activePrompt ? activePrompt.id : "")
@@ -122,15 +162,16 @@ Item {
 
   function moveSelection(delta) {
     if (filteredPrompts.length === 0) return
-    pointerGate.reset()
     cursorActive = true
-    selectedIndex = (selectedIndex + delta + filteredPrompts.length) % filteredPrompts.length
+    var next = selectedIndex + delta
+    if (next < 0) next = 0
+    if (next >= filteredPrompts.length) next = filteredPrompts.length - 1
+    selectedIndex = next
     promptList.positionViewAtIndex(selectedIndex, ListView.Contain)
   }
 
   function moveSelectionAbsolute(idx) {
     if (filteredPrompts.length === 0) return
-    pointerGate.reset()
     cursorActive = true
     selectedIndex = Math.max(0, Math.min(idx, filteredPrompts.length - 1))
     promptList.positionViewAtIndex(selectedIndex, ListView.Contain)
@@ -153,9 +194,95 @@ Item {
     triggerRun()
   }
 
+  function buildActions() {
+    var p = activePrompt
+    var list = []
+    if (p) {
+      list.push({ id: "run", icon: "󰐊", label: strings.t("picker.actionRun"), shortcut: "↵" })
+      if (primaryEnum) {
+        list.push({
+          id: "pick-enum",
+          icon: "󰒺",
+          label: strings.t("picker.actionPick").arg(primaryEnum.label),
+          shortcut: "Tab"
+        })
+      }
+    }
+    list.push({
+      id: "toggle-context",
+      icon: "󰈈",
+      label: peekMode === "context" ? strings.t("picker.actionHideContext") : strings.t("picker.actionShowContext"),
+      shortcut: "^O"
+    })
+    if (canSwapContext) {
+      list.push({
+        id: "swap-context",
+        icon: "󰓡",
+        label: ctxSource === "primary" ? strings.t("picker.actionUseClipboard") : strings.t("picker.actionUseSelection"),
+        shortcut: "^Tab"
+      })
+    }
+    if (p) {
+      list.push({
+        id: "toggle-template",
+        icon: "󰅩",
+        label: peekMode === "template" ? strings.t("picker.actionHideTemplate") : strings.t("picker.actionInspectTemplate"),
+        shortcut: "^I"
+      })
+      list.push({ id: "edit", icon: "󰏫", label: strings.t("picker.editPrompt"), shortcut: "^E" })
+    }
+    list.push({ id: "new", icon: "󰐕", label: strings.t("picker.newPrompt"), shortcut: "^N" })
+    if (p) {
+      list.push({ id: "delete", icon: "󰆴", label: strings.t("picker.deletePrompt"), shortcut: "Del", destructive: true })
+    }
+    return list
+  }
+
+  function openActions() {
+    closeAllDropdowns()
+    actionPopover.open(buildActions())
+  }
+
+  function executeAction(actionId) {
+    var p = activePrompt
+    if (actionId === "run" && p) {
+      triggerRun()
+      return
+    } else if (actionId === "pick-enum") {
+      Qt.callLater(function() { root.openPrimaryEnum() })
+      return
+    } else if (actionId === "toggle-context") {
+      peekMode = (peekMode === "context") ? "" : "context"
+    } else if (actionId === "swap-context") {
+      if (service) service.toggleContextSource()
+    } else if (actionId === "toggle-template" && p) {
+      peekMode = (peekMode === "template") ? "" : "template"
+    } else if (actionId === "edit" && p) {
+      editRequested(p)
+      return
+    } else if (actionId === "new") {
+      newRequested()
+      return
+    } else if (actionId === "delete" && p) {
+      deleteRequested(p)
+      return
+    }
+    focusFilter()
+  }
+
   function handleEscape() {
+    if (actionPopover.opened) {
+      actionPopover.close()
+      focusFilter()
+      return true
+    }
     if (anyEnumPopupOpen) {
       closeAllDropdowns()
+      focusFilter()
+      return true
+    }
+    if (peekMode.length > 0) {
+      peekMode = ""
       focusFilter()
       return true
     }
@@ -181,6 +308,11 @@ Item {
     id: pickerKeys
     Keys.onPressed: function(event) {
       if (root.modalOpen) return
+
+      if (actionPopover.opened) {
+        if (actionPopover.handleKey(event)) event.accepted = true
+        return
+      }
 
       var ctrl = !!(event.modifiers & Qt.ControlModifier)
       var alt = !!(event.modifiers & Qt.AltModifier)
@@ -208,15 +340,24 @@ Item {
         }
       }
 
-      if (ctrl && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+      if (ctrl && event.key === Qt.Key_K) {
+        root.openActions()
+        event.accepted = true
+      } else if (ctrl && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
         if (root.service) root.service.toggleContextSource()
+        event.accepted = true
+      } else if (ctrl && event.key === Qt.Key_O) {
+        root.peekMode = (root.peekMode === "context") ? "" : "context"
+        event.accepted = true
+      } else if (ctrl && event.key === Qt.Key_I) {
+        if (root.activePrompt) root.peekMode = (root.peekMode === "template") ? "" : "template"
         event.accepted = true
       } else if (event.key === Qt.Key_Tab || (event.key === Qt.Key_Right && root.filterText.length === 0)) {
         if (root.openPrimaryEnum()) event.accepted = true
       } else if (event.key === Qt.Key_Down || (ctrl && event.key === Qt.Key_J)) {
         root.moveSelection(1)
         event.accepted = true
-      } else if (event.key === Qt.Key_Up || (ctrl && event.key === Qt.Key_K)) {
+      } else if (event.key === Qt.Key_Up) {
         root.moveSelection(-1)
         event.accepted = true
       } else if (event.key === Qt.Key_PageDown) {
@@ -225,10 +366,10 @@ Item {
       } else if (event.key === Qt.Key_PageUp) {
         root.moveSelection(-5)
         event.accepted = true
-      } else if (event.key === Qt.Key_Home) {
+      } else if (event.key === Qt.Key_Home && root.filterText.length === 0) {
         root.moveSelectionAbsolute(0)
         event.accepted = true
-      } else if (event.key === Qt.Key_End) {
+      } else if (event.key === Qt.Key_End && root.filterText.length === 0) {
         root.moveSelectionAbsolute(root.filteredPrompts.length - 1)
         event.accepted = true
       } else if (ctrl && event.key === Qt.Key_N) {
@@ -249,28 +390,30 @@ Item {
 
   Column {
     anchors.fill: parent
-    spacing: root.contentSpacing
+    spacing: 0
 
-    // Top search bar (mirrors Clipboard.qml: transparent header + single right action)
+    // 1. Top Command Bar (50px, matching Raycast & sarah.snippets)
     Item {
+      id: topBar
       width: parent.width
-      height: root.headerHeight
+      height: Style.space(50)
 
       PlainText {
         id: searchIcon
         anchors.left: parent.left
+        anchors.leftMargin: Style.space(16)
         anchors.verticalCenter: parent.verticalCenter
-        text: "󰍉"
-        color: Util.alpha(root.foreground, 0.55)
+        text: "✦"
+        color: root.selectedText
         font.family: root.fontFamily
         font.pixelSize: Style.font.heading
       }
 
       Item {
         anchors.left: searchIcon.right
-        anchors.leftMargin: Style.spacing.lg
-        anchors.right: newButton.left
-        anchors.rightMargin: Style.spacing.sm
+        anchors.leftMargin: Style.space(12)
+        anchors.right: topRightMeta.left
+        anchors.rightMargin: Style.space(12)
         anchors.top: parent.top
         anchors.bottom: parent.bottom
 
@@ -280,7 +423,7 @@ Item {
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           text: root.strings.t("picker.searchPlaceholder")
-          color: Util.alpha(root.foreground, 0.55)
+          color: Util.alpha(root.foreground, 0.48)
           font.family: root.fontFamily
           font.pixelSize: Style.font.heading
           elide: Text.ElideRight
@@ -303,522 +446,443 @@ Item {
         }
       }
 
-      PanelActionButton {
-        id: newButton
-        enabled: !root.modalOpen
+      Row {
+        id: topRightMeta
         anchors.right: parent.right
+        anchors.rightMargin: Style.space(14)
         anchors.verticalCenter: parent.verticalCenter
-        iconText: "󰐕"
-        tooltipText: root.strings.t("picker.newPrompt")
-        foreground: Util.alpha(root.foreground, 0.55)
-        hoverColor: root.selectedText
-        fontFamily: root.fontFamily
-        onClicked: root.newRequested()
+        spacing: Style.space(8)
+
+        // Context pill: [Selection · 123c] or [Clipboard · 48c] (click or ^O to peek)
+        Rectangle {
+          id: contextPill
+          height: Style.space(26)
+          width: Math.min(Style.space(190), ctxPillRow.implicitWidth + Style.space(16))
+          radius: Style.space(6)
+          color: (root.peekMode === "context" || ctxPillMouse.containsMouse)
+            ? Util.alpha(root.selectedText, 0.16)
+            : Util.alpha(root.foreground, 0.07)
+          border.width: 1
+          border.color: root.peekMode === "context"
+            ? Util.alpha(root.selectedText, 0.45)
+            : Util.alpha(root.foreground, 0.10)
+          anchors.verticalCenter: parent.verticalCenter
+
+          Row {
+            id: ctxPillRow
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+
+            Rectangle {
+              width: Style.space(6)
+              height: Style.space(6)
+              radius: Math.round(width / 2)
+              anchors.verticalCenter: parent.verticalCenter
+              color: root.ctxSource === "empty"
+                ? Util.alpha(root.foreground, 0.35)
+                : root.selectedText
+            }
+
+            PlainText {
+              text: {
+                if (root.ctxSource === "empty") return root.strings.t("context.empty")
+                var srcLabel = root.ctxSource === "primary"
+                  ? root.strings.t("context.selection")
+                  : root.strings.t("context.clipboard")
+                return srcLabel + " · " + Commons.I18n.formatNumber(root.ctxText.length) + "c"
+              }
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: root.peekMode === "context" ? root.selectedText : Util.alpha(root.foreground, 0.78)
+              elide: Text.ElideRight
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          MouseArea {
+            id: ctxPillMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.peekMode = (root.peekMode === "context") ? "" : "context"
+          }
+        }
+
+        // New prompt chip [+ ^N]
+        Rectangle {
+          height: Style.space(26)
+          width: newChipRow.implicitWidth + Style.space(16)
+          radius: Style.space(6)
+          color: newMouse.containsMouse
+            ? Util.alpha(root.foreground, 0.14)
+            : Util.alpha(root.foreground, 0.07)
+          border.width: 1
+          border.color: Util.alpha(root.foreground, 0.10)
+          anchors.verticalCenter: parent.verticalCenter
+
+          Row {
+            id: newChipRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: "+"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.bold: true
+              color: root.foreground
+            }
+            PlainText {
+              text: "^N"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: Util.alpha(root.foreground, 0.6)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          MouseArea {
+            id: newMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.newRequested()
+          }
+        }
       }
     }
 
-    // 50/50 split stage (matching Clipboard.qml)
-    Item {
+    Rectangle {
       width: parent.width
-      height: parent.height - root.headerHeight - root.contentSpacing
+      height: 1
+      color: Util.alpha(root.foreground, 0.10)
+    }
+
+    // Inline argument strip: only appears when the highlighted prompt has enum options
+    Rectangle {
+      id: inlineArgBar
+      visible: enumRepeater.count > 0 && root.filteredPrompts.length > 0
+      width: parent.width
+      height: visible ? (enumRow.implicitHeight + Style.space(12)) : 0
+      color: Util.alpha(root.foreground, 0.03)
+      z: 10
 
       Row {
-        anchors.fill: parent
-        spacing: 0
-        visible: root.filteredPrompts.length > 0
+        id: enumRow
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: Style.space(16)
+        anchors.rightMargin: Style.space(16)
+        spacing: Style.space(12)
 
-        // Left pane: Prompt list
-        Item {
-          width: Math.floor(parent.width * 0.48)
-          height: parent.height
-          clip: true
+        Repeater {
+          id: enumRepeater
+          model: root.activeParsed.enums
 
-          ListView {
-            id: promptList
-            anchors.fill: parent
-            anchors.rightMargin: root.contentMargin
-            model: root.filteredPrompts
-            clip: true
-            spacing: Style.space(4)
-            boundsBehavior: Flickable.StopAtBounds
+          Row {
+            id: enumSlot
+            required property int index
+            required property var modelData
 
-            WheelHandler {
-              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-              target: null
-              onWheel: function(event) { Util.wheelScroll(promptList, event, Style.space(44) * 3) }
+            readonly property bool popupOpen: dropdown.popupOpen
+            function open() { dropdown.open() }
+            function close() { dropdown.close() }
+
+            spacing: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+
+            PlainText {
+              anchors.verticalCenter: parent.verticalCenter
+              text: enumSlot.modelData.label.toUpperCase()
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 0.5
+              color: Util.alpha(root.foreground, 0.55)
             }
 
-            delegate: BorderSurface {
-              id: row
-              required property int index
-              required property var modelData
-
-              readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
-              readonly property string subtitleText: PromptModel.rowSubtitle(
-                modelData,
-                root.service ? root.service.installedAgents : [],
-                root.strings.t("picker.asksFor")
-              )
-              readonly property bool hasSubtitle: subtitleText.length > 0
-
-              width: ListView.view.width
-              height: hasSubtitle
-                ? Math.max(Style.space(44), Style.font.title + Style.font.caption + Style.spacing.sm + Style.space(12))
-                : Math.max(Style.space(36), Style.font.title + Style.space(14))
-              radius: root.innerRadius
-              color: hasCursor ? root.selectedBackground : "transparent"
-              borderSpec: hasCursor ? root.selectedBorderSpec : Border.none()
-
-              readonly property string shortcutLabel: PromptModel.formatShortcutDisplay(modelData.shortcut)
-              readonly property bool showHoverActions: row.hasCursor && rowHover.hovered && !root.modalOpen
-              readonly property bool showRowKeys: !showHoverActions && (index < 9 || shortcutLabel.length > 0)
-
-              HoverHandler { id: rowHover }
-
-              Row {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: row.showHoverActions
-                  ? Style.space(62)
-                  : (row.showRowKeys ? (rowKeys.implicitWidth + Style.space(18)) : Style.space(10))
-                spacing: Style.space(10)
-
-                PlainText {
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: row.modelData.icon || "󰭹"
-                  color: row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.72)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
-                  width: Style.space(18)
-                  horizontalAlignment: Text.AlignHCenter
-                }
-
-                Column {
-                  anchors.verticalCenter: parent.verticalCenter
-                  width: parent.width - Style.space(28)
-                  spacing: Style.spacing.xxs
-
-                  PlainText {
-                    width: parent.width
-                    text: row.modelData.name
-                    color: row.hasCursor ? root.selectedText : root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.title
-                    elide: Text.ElideRight
-                  }
-
-                  PlainText {
-                    visible: row.hasSubtitle
-                    width: parent.width
-                    text: row.subtitleText
-                    color: row.hasCursor ? Util.alpha(root.selectedText, 0.72) : Util.alpha(root.foreground, 0.55)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    elide: Text.ElideRight
-                  }
-                }
+            SearchableDropdown {
+              id: dropdown
+              width: Style.space(180)
+              showLabel: false
+              options: enumSlot.modelData.options
+              value: (root.service && root.activePrompt)
+                ? root.service.lastChoiceFor(root.activePrompt.id, enumSlot.modelData.key, enumSlot.modelData.defaultValue)
+                : enumSlot.modelData.defaultValue
+              foreground: root.foreground
+              background: root.background
+              popupBorder: root.border
+              accent: root.selectedText
+              fontFamily: root.fontFamily
+              onPopupOpenChanged: {
+                if (!popupOpen && root.visible && !root.modalOpen) root.focusFilter()
               }
-
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onPositionChanged: function(mouse) {
-                  if (!pointerGate.moved(row, mouse)) return
-                  root.cursorActive = true
-                  root.selectedIndex = row.index
+              onChanged: function(val) {
+                if (root.service && root.activePrompt) {
+                  root.service.setLastChoice(root.activePrompt.id, enumSlot.modelData.key, val)
                 }
-                onClicked: {
-                  root.cursorActive = true
-                  root.selectedIndex = row.index
-                  root.triggerRun()
-                }
-              }
-
-              // Quiet global shortcut + 1-9 quick key badges (yield to hover actions)
-              Row {
-                id: rowKeys
-                visible: row.showRowKeys
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(8)
-
-                PlainText {
-                  visible: row.shortcutLabel.length > 0
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: row.shortcutLabel
-                  color: row.hasCursor ? Util.alpha(root.selectedText, 0.72) : Util.alpha(root.foreground, 0.55)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
-
-                PlainText {
-                  visible: row.index < 9
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: String(row.index + 1)
-                  color: row.hasCursor ? Util.alpha(root.selectedText, 0.65) : Util.alpha(root.foreground, 0.42)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  width: Style.space(12)
-                  horizontalAlignment: Text.AlignRight
-                }
-              }
-
-              // Hover-only actions on selected row tinted with selectedText (Clipboard pattern)
-              Row {
-                visible: row.showHoverActions
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
-
-                PanelActionButton {
-                  iconText: "󰏫"
-                  tooltipText: root.strings.t("picker.editPrompt")
-                  foreground: Util.alpha(root.selectedText, 0.55)
-                  hoverColor: root.selectedText
-                  fontFamily: root.fontFamily
-                  fontSize: Style.font.body
-                  onClicked: root.editRequested(row.modelData)
-                }
-
-                PanelActionButton {
-                  iconText: "✕"
-                  tooltipText: root.strings.t("picker.deletePrompt")
-                  foreground: Util.alpha(root.selectedText, 0.55)
-                  hoverColor: Commons.Color.urgent
-                  fontFamily: root.fontFamily
-                  fontSize: Style.font.body
-                  onClicked: root.deleteRequested(row.modelData)
+                if (enumSlot.index + 1 < enumRepeater.count) {
+                  var nextEnum = enumRepeater.itemAt(enumSlot.index + 1)
+                  if (nextEnum) Qt.callLater(function() { nextEnum.open() })
+                } else if (root.activeParsed.texts.length === 0) {
+                  Qt.callLater(function() { root.triggerRun() })
+                } else {
+                  root.focusFilter()
                 }
               }
             }
           }
         }
+      }
 
-        // Right pane: Inspector, inline enum picker, context preview, bottom-right actions
-        Item {
-          id: inspectorPane
-          width: parent.width - Math.floor(parent.width * 0.48)
-          height: parent.height
-          clip: true
+      PlainText {
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(16)
+        anchors.verticalCenter: parent.verticalCenter
+        text: "Tab"
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        color: Util.alpha(root.foreground, 0.45)
+      }
+    }
 
-          // Single hairline divider recipe (border 0.28, matching Clipboard.qml)
-          Rectangle {
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            width: Style.normalBorderWidth
-            color: Util.alpha(root.border, 0.28)
+    Rectangle {
+      visible: inlineArgBar.visible
+      width: parent.width
+      height: 1
+      color: Util.alpha(root.foreground, 0.08)
+    }
+
+    // 2. Single-column AI Commands list
+    Item {
+      id: listHost
+      width: parent.width
+      height: parent.height
+        - topBar.height
+        - 2
+        - footerBar.height
+        - (inlineArgBar.visible ? (inlineArgBar.height + 1) : 0)
+        - (peekDrawer.visible ? (peekDrawer.height + 1) : 0)
+      clip: true
+
+      // Section header
+      Item {
+        id: sectionHeader
+        visible: root.filteredPrompts.length > 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.leftMargin: Style.space(10)
+        anchors.rightMargin: Style.space(10)
+        anchors.topMargin: Style.space(6)
+        height: Style.space(26)
+
+        PlainText {
+          anchors.left: parent.left
+          anchors.leftMargin: Style.space(10)
+          anchors.bottom: parent.bottom
+          anchors.bottomMargin: Style.space(4)
+          text: root.filterText.trim().length > 0
+            ? (root.strings.t("picker.sectionMatches") + " · " + root.filteredPrompts.length)
+            : root.strings.t("picker.sectionCommands")
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+          font.letterSpacing: 0.6
+          color: Util.alpha(root.foreground, 0.52)
+        }
+      }
+
+      ListView {
+        id: promptList
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: sectionHeader.bottom
+        anchors.bottom: parent.bottom
+        anchors.leftMargin: Style.space(10)
+        anchors.rightMargin: Style.space(10)
+        anchors.bottomMargin: Style.space(6)
+        model: root.filteredPrompts
+        spacing: Style.space(2)
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        visible: root.filteredPrompts.length > 0
+
+        WheelHandler {
+          acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+          target: null
+          onWheel: function(event) { Util.wheelScroll(promptList, event, Style.space(42) * 3) }
+        }
+
+        delegate: Rectangle {
+          id: row
+          required property int index
+          required property var modelData
+
+          readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
+          readonly property string summaryText: root.rowSummaryText(modelData)
+          readonly property string modelBadgeText: root.rowModelBadge(modelData)
+          readonly property string shortcutLabel: PromptModel.formatShortcutDisplay(modelData.shortcut)
+          readonly property bool showQuickDigit: root.filterText.trim().length === 0 && index < 9
+
+          width: promptList.width
+          height: Style.space(40)
+          radius: root.innerRadius
+          color: hasCursor
+            ? root.selectedBackground
+            : (rowMouse.containsMouse ? Util.alpha(root.foreground, 0.05) : "transparent")
+          border.width: hasCursor ? 1 : 0
+          border.color: hasCursor ? Util.alpha(root.selectedText, 0.25) : "transparent"
+
+          MouseArea {
+            id: rowMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onPositionChanged: function(mouse) {
+              if (!pointerGate.moved(row, mouse)) return
+              root.cursorActive = true
+              root.selectedIndex = row.index
+            }
+            onClicked: {
+              root.cursorActive = true
+              root.selectedIndex = row.index
+              root.triggerRun()
+            }
           }
 
-          Item {
-            anchors.fill: parent
-            anchors.leftMargin: root.contentMargin
+          // Left 24x24 icon tile
+          Rectangle {
+            id: iconTile
+            width: Style.space(24)
+            height: Style.space(24)
+            radius: Style.space(6)
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            color: row.hasCursor
+              ? Util.alpha(root.selectedText, 0.16)
+              : Util.alpha(root.foreground, 0.07)
 
-            Column {
-              id: inspectorContent
+            PlainText {
+              anchors.centerIn: parent
+              text: row.modelData.icon || "󰭹"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.78)
+            }
+          }
+
+          // Title + muted single-line subtitle
+          Item {
+            anchors.left: iconTile.right
+            anchors.leftMargin: Style.space(10)
+            anchors.right: rightMeta.left
+            anchors.rightMargin: Style.space(12)
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            clip: true
+
+            Row {
               anchors.left: parent.left
               anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.bottom: actionFooter.top
-              anchors.bottomMargin: Style.spacing.md
-              spacing: Style.spacing.xxl
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(10)
 
-              // Prompt identity + quiet agent/model line (no badge box)
-              Column {
-                width: parent.width
-                spacing: Style.spacing.xs
-
-                Row {
-                  width: parent.width
-                  spacing: Style.spacing.lg
-
-                  PlainText {
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.activePrompt ? (root.activePrompt.icon || "󰭹") : ""
-                    color: root.selectedText
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.heading
-                  }
-
-                  PlainText {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width - Style.space(28)
-                    text: root.activePrompt ? root.activePrompt.name : ""
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.heading
-                    elide: Text.ElideRight
-                  }
-                }
-
-                Row {
-                  width: parent.width
-                  spacing: Style.spacing.md
-
-                  readonly property string resolvedAgentId: root.service && root.activePrompt
-                    ? root.service.resolvedAgentFor(root.activePrompt)
-                    : ""
-                  readonly property string agentName: PromptModel.agentDisplayName(
-                    resolvedAgentId,
-                    root.service ? root.service.installedAgents : []
-                  )
-                  readonly property string modelLabel: {
-                    if (!root.activePrompt || !root.activePrompt.model) return root.strings.t("picker.modelDefault")
-                    var list = root.service ? root.service.modelsFor(resolvedAgentId) : []
-                    return PromptModel.modelDisplayName(root.activePrompt.model, list)
-                  }
-
-                  AgentMark {
-                    anchors.verticalCenter: parent.verticalCenter
-                    logoId: PromptModel.agentLogoId(
-                      parent.resolvedAgentId,
-                      root.service ? root.service.installedAgents : []
-                    )
-                    markSize: Style.space(13)
-                    inkColor: root.foreground
-                  }
-
-                  PlainText {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width - Style.space(22)
-                    text: {
-                      var base = parent.agentName + " · " + parent.modelLabel
-                      var sc = root.activePrompt ? PromptModel.formatShortcutDisplay(root.activePrompt.shortcut) : ""
-                      return sc ? (base + " · " + sc) : base
-                    }
-                    color: Util.alpha(root.foreground, 0.72)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    elide: Text.ElideRight
-                  }
-                }
-              }
-
-              // Inline enum placeholder selectors (Tab opens -> Enter runs immediately)
-              Column {
-                width: parent.width
-                spacing: Style.spacing.md
-                visible: enumRepeater.count > 0
-
-                Repeater {
-                  id: enumRepeater
-                  model: root.activeParsed.enums
-
-                  Item {
-                    id: enumSlot
-                    required property int index
-                    required property var modelData
-
-                    readonly property bool popupOpen: dropdown.popupOpen
-                    function open() { dropdown.open() }
-                    function close() { dropdown.close() }
-
-                    width: parent.width
-                    height: enumSlotCol.implicitHeight
-
-                    Column {
-                      id: enumSlotCol
-                      width: parent.width
-                      spacing: Style.spacing.xs
-
-                      Item {
-                        width: parent.width
-                        height: enumLabel.implicitHeight
-
-                        SectionLabel {
-                          id: enumLabel
-                          anchors.left: parent.left
-                          anchors.verticalCenter: parent.verticalCenter
-                          text: enumSlot.modelData.label
-                          foreground: root.foreground
-                          fontFamily: root.fontFamily
-                        }
-
-                        PlainText {
-                          visible: enumSlot.index === 0
-                          anchors.right: parent.right
-                          anchors.verticalCenter: parent.verticalCenter
-                          text: "Tab"
-                          color: Util.alpha(root.foreground, 0.55)
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                        }
-                      }
-
-                      SearchableDropdown {
-                        id: dropdown
-                        width: parent.width
-                        showLabel: false
-                        options: enumSlot.modelData.options
-                        value: (root.service && root.activePrompt)
-                          ? root.service.lastChoiceFor(root.activePrompt.id, enumSlot.modelData.key, enumSlot.modelData.defaultValue)
-                          : enumSlot.modelData.defaultValue
-                        foreground: root.foreground
-                        background: root.background
-                        popupBorder: root.border
-                        accent: root.selectedText
-                        fontFamily: root.fontFamily
-                        onPopupOpenChanged: {
-                          if (!popupOpen && root.visible && !root.modalOpen) root.focusFilter()
-                        }
-                        onChanged: function(val) {
-                          if (root.service && root.activePrompt) {
-                            root.service.setLastChoice(root.activePrompt.id, enumSlot.modelData.key, val)
-                          }
-                          if (enumSlot.index + 1 < enumRepeater.count) {
-                            var nextEnum = enumRepeater.itemAt(enumSlot.index + 1)
-                            if (nextEnum) Qt.callLater(function() { nextEnum.open() })
-                          } else if (root.activeParsed.texts.length === 0) {
-                            Qt.callLater(function() { root.triggerRun() })
-                          } else {
-                            root.focusFilter()
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-
-              // Clean template preview (3-4 lines, 0.72 ink, no box)
               PlainText {
-                width: parent.width
-                text: root.activePrompt ? PromptModel.previewTemplate(root.activePrompt.template) : ""
-                color: Util.alpha(root.foreground, 0.72)
+                id: nameText
+                text: row.modelData.name
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.Wrap
-                maximumLineCount: 4
+                font.bold: row.hasCursor
+                color: row.hasCursor ? root.selectedText : root.foreground
                 elide: Text.ElideRight
-                lineHeight: 1.38
+                width: Math.min(implicitWidth, Style.space(210))
+                anchors.verticalCenter: parent.verticalCenter
               }
 
-              // Single borderless context inset (fg 0.06, clamped radius)
-              Rectangle {
-                id: contextInset
-                width: parent.width
-                height: contextCol.implicitHeight + Style.space(20)
-                radius: root.innerRadius
-                color: Util.alpha(root.foreground, 0.06)
+              PlainText {
+                visible: row.summaryText.length > 0
+                text: row.summaryText
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                color: row.hasCursor
+                  ? Util.alpha(root.selectedText, 0.72)
+                  : Util.alpha(root.foreground, 0.48)
+                elide: Text.ElideRight
+                width: Math.max(0, parent.width - nameText.width - Style.space(10))
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+          }
 
-                readonly property string ctxSource: root.service ? root.service.effectiveContextSource : "empty"
-                readonly property string ctxText: root.service ? root.service.effectiveContextText : ""
-                readonly property bool canSwap: !!(root.service && root.service.capturedPrimary.length > 0 && root.service.capturedClipboard.length > 0)
+          // Right side: optional pinned model pill + global shortcut + [1..9] keycap
+          Row {
+            id: rightMeta
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
 
-                Column {
-                  id: contextCol
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                  anchors.margins: Style.space(10)
-                  spacing: Style.spacing.sm
+            Rectangle {
+              visible: row.modelBadgeText.length > 0
+              height: Style.space(22)
+              width: Math.min(Style.space(190), modelBadgeLabel.implicitWidth + Style.space(12))
+              radius: Style.space(5)
+              color: row.hasCursor
+                ? Util.alpha(root.selectedText, 0.14)
+                : Util.alpha(root.foreground, 0.07)
+              anchors.verticalCenter: parent.verticalCenter
 
-                  Item {
-                    width: parent.width
-                    height: sourceCaption.implicitHeight
-
-                    PlainText {
-                      id: sourceCaption
-                      anchors.left: parent.left
-                      anchors.right: swapHint.visible ? swapHint.left : parent.right
-                      anchors.rightMargin: Style.spacing.sm
-                      text: {
-                        if (contextInset.ctxSource === "empty") return root.strings.t("context.empty")
-                        var srcLabel = contextInset.ctxSource === "primary"
-                          ? root.strings.t("context.selection")
-                          : root.strings.t("context.clipboard")
-                        var countStr = root.strings.tn("context.chars", contextInset.ctxText.length)
-                          .arg(Commons.I18n.formatNumber(contextInset.ctxText.length))
-                        return srcLabel + " · " + countStr
-                      }
-                      color: Util.alpha(root.foreground, 0.55)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      font.bold: true
-                      elide: Text.ElideRight
-                    }
-
-                    PlainText {
-                      id: swapHint
-                      visible: contextInset.canSwap
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: root.strings.t("context.swapHint")
-                      color: Util.alpha(root.foreground, 0.55)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-
-                      MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: if (root.service) root.service.toggleContextSource()
-                      }
-                    }
-                  }
-
-                  PlainText {
-                    visible: contextInset.ctxText.length > 0
-                    width: parent.width
-                    text: contextInset.ctxText
-                    color: Util.alpha(root.foreground, 0.72)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 4
-                    elide: Text.ElideRight
-                    lineHeight: 1.35
-                  }
-                }
+              PlainText {
+                id: modelBadgeLabel
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - Style.space(10))
+                text: row.modelBadgeText
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.65)
+                elide: Text.ElideRight
               }
             }
 
-            // Bottom-right actions + quiet plain hints (Clipboard.qml placement, no footer bar)
-            Item {
-              id: actionFooter
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.bottom: parent.bottom
-              height: runButton.implicitHeight
+            Rectangle {
+              visible: row.shortcutLabel.length > 0
+              height: Style.space(22)
+              width: scLabel.implicitWidth + Style.space(12)
+              radius: Style.space(5)
+              color: row.hasCursor
+                ? Util.alpha(root.selectedText, 0.16)
+                : Util.alpha(root.foreground, 0.08)
+              anchors.verticalCenter: parent.verticalCenter
 
               PlainText {
-                anchors.left: parent.left
-                anchors.right: runButton.left
-                anchors.rightMargin: Style.spacing.lg
-                anchors.verticalCenter: parent.verticalCenter
-                text: {
-                  var hints = [root.strings.t("picker.hintRun")]
-                  if (root.filteredPrompts.length > 0) {
-                    hints.push(root.filterText.length > 0
-                      ? root.strings.t("picker.hintQuickRunFiltered")
-                      : root.strings.t("picker.hintQuickRun"))
-                  }
-                  if (root.primaryEnum) hints.push(root.strings.t("picker.hintPick").arg(root.primaryEnum.label))
-                  hints.push(root.strings.t("picker.hintEdit"))
-                  return hints.join("   ")
-                }
-                color: Util.alpha(root.foreground, 0.55)
+                id: scLabel
+                anchors.centerIn: parent
+                text: row.shortcutLabel
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
-                elide: Text.ElideRight
+                color: row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.75)
               }
+            }
 
-              Button {
-                id: runButton
-                enabled: !root.modalOpen && root.activePrompt !== null
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                selected: true
-                text: root.strings.t("picker.run")
-                foreground: root.foreground
-                accent: root.selectedText
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                onClicked: root.triggerRun()
+            Rectangle {
+              visible: row.showQuickDigit
+              width: Style.space(20)
+              height: Style.space(20)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, row.hasCursor ? 0.14 : 0.06)
+              border.width: 1
+              border.color: Util.alpha(root.foreground, 0.10)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                anchors.centerIn: parent
+                text: String(row.index + 1)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.50)
               }
             }
           }
@@ -828,18 +892,9 @@ Item {
       // Empty / no-matches state
       Column {
         anchors.centerIn: parent
-        width: parent.width - 2 * root.contentMargin
-        spacing: Style.space(8)
+        width: parent.width - Style.space(40)
+        spacing: Style.space(10)
         visible: root.filteredPrompts.length === 0
-
-        PlainText {
-          text: "󰭹"
-          color: root.selectedText
-          opacity: 0.75
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.displayLarge
-          anchors.horizontalCenter: parent.horizontalCenter
-        }
 
         PlainText {
           width: parent.width
@@ -847,12 +902,362 @@ Item {
           text: root.filterText.length > 0
             ? root.strings.t("picker.noMatches").arg(root.filterText)
             : root.strings.t("picker.empty")
-          color: Util.alpha(root.foreground, 0.72)
+          color: Util.alpha(root.foreground, 0.65)
           font.family: root.fontFamily
-          font.pixelSize: Style.font.title
+          font.pixelSize: Style.font.body
           elide: Text.ElideRight
         }
+
+        Rectangle {
+          anchors.horizontalCenter: parent.horizontalCenter
+          width: emptyCta.implicitWidth + Style.space(20)
+          height: Style.space(30)
+          radius: Style.space(6)
+          color: emptyMouse.containsMouse ? root.selectedBackground : Util.alpha(root.foreground, 0.08)
+          border.width: 1
+          border.color: Util.alpha(root.foreground, 0.14)
+
+          PlainText {
+            id: emptyCta
+            anchors.centerIn: parent
+            text: root.strings.t("picker.newPrompt") + " (^N)"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            color: emptyMouse.containsMouse ? root.selectedText : root.foreground
+          }
+
+          MouseArea {
+            id: emptyMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.newRequested()
+          }
+        }
       }
+    }
+
+    // Optional collapsible peek drawer (^O selection preview or ^I prompt template)
+    Rectangle {
+      visible: root.peekMode.length > 0
+      width: parent.width
+      height: 1
+      color: Util.alpha(root.foreground, 0.10)
+    }
+
+    Rectangle {
+      id: peekDrawer
+      visible: root.peekMode.length > 0
+      width: parent.width
+      height: Style.space(116)
+      color: Util.alpha(root.foreground, 0.035)
+      clip: true
+
+      Column {
+        anchors.fill: parent
+        anchors.margins: Style.space(12)
+        spacing: Style.space(6)
+
+        Item {
+          width: parent.width
+          height: Style.space(18)
+
+          PlainText {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: {
+              if (root.peekMode === "template" && root.activePrompt) {
+                return root.activePrompt.name + "  ·  " + root.activeAgentName + " · " + root.activeModelLabel
+              }
+              if (root.ctxSource === "empty") return root.strings.t("context.empty")
+              var srcLabel = root.ctxSource === "primary"
+                ? root.strings.t("context.selection")
+                : root.strings.t("context.clipboard")
+              var countStr = root.strings.tn("context.chars", root.ctxText.length)
+                .arg(Commons.I18n.formatNumber(root.ctxText.length))
+              return srcLabel + "  ·  " + countStr
+            }
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            color: Util.alpha(root.foreground, 0.65)
+          }
+
+          PlainText {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: (root.peekMode === "context" && root.canSwapContext)
+              ? (root.strings.t("context.swapHint") + "  ·  Esc close")
+              : "Esc close"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            color: Util.alpha(root.foreground, 0.50)
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: (root.peekMode === "context" && root.canSwapContext) ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: {
+                if (root.peekMode === "context" && root.canSwapContext && root.service) {
+                  root.service.toggleContextSource()
+                }
+              }
+            }
+          }
+        }
+
+        Flickable {
+          width: parent.width
+          height: parent.height - Style.space(24)
+          contentWidth: width
+          contentHeight: peekText.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+
+          PlainText {
+            id: peekText
+            width: parent.width
+            text: {
+              if (root.peekMode === "template") {
+                return root.activePrompt ? PromptModel.previewTemplate(root.activePrompt.template) : ""
+              }
+              return root.ctxText.length > 0 ? root.ctxText : root.strings.t("context.empty")
+            }
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            color: Util.alpha(root.foreground, 0.85)
+            wrapMode: Text.Wrap
+            lineHeight: 1.35
+          }
+        }
+      }
+    }
+
+    Rectangle {
+      width: parent.width
+      height: 1
+      color: Util.alpha(root.foreground, 0.10)
+    }
+
+    // 3. Raycast Bottom Action Bar (40px)
+    Item {
+      id: footerBar
+      width: parent.width
+      height: Style.space(40)
+
+      // Left: Agent mark + active agent/model + optional ^Tab swap hint
+      Row {
+        anchors.left: parent.left
+        anchors.leftMargin: Style.space(14)
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(7)
+
+        AgentMark {
+          anchors.verticalCenter: parent.verticalCenter
+          logoId: PromptModel.agentLogoId(root.activeAgentId, root.service ? root.service.installedAgents : [])
+          markSize: Style.space(13)
+          inkColor: root.foreground
+        }
+
+        PlainText {
+          text: {
+            var base = root.activeAgentName + " · " + root.activeModelLabel
+            return root.canSwapContext ? (base + "  ·  " + root.strings.t("context.swapHint")) : base
+          }
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          color: Util.alpha(root.foreground, 0.56)
+          anchors.verticalCenter: parent.verticalCenter
+        }
+      }
+
+      // Right: Run ↵ | optional Tab <Enum> | Actions ^K
+      Row {
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(12)
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(6)
+
+        // Primary action: Run ↵
+        Rectangle {
+          visible: root.activePrompt !== null
+          height: Style.space(26)
+          width: runRow.implicitWidth + Style.space(14)
+          radius: Style.space(5)
+          color: runMouse.containsMouse ? root.selectedBackground : "transparent"
+
+          Row {
+            id: runRow
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+
+            PlainText {
+              text: root.strings.t("picker.run")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              color: runMouse.containsMouse ? root.selectedText : root.foreground
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: Style.space(20)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.10)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                anchors.centerIn: parent
+                text: "↵"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: runMouse.containsMouse ? root.selectedText : Util.alpha(root.foreground, 0.72)
+              }
+            }
+          }
+
+          MouseArea {
+            id: runMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.triggerRun()
+          }
+        }
+
+        Rectangle {
+          visible: root.primaryEnum !== null
+          width: 1
+          height: Style.space(14)
+          color: Util.alpha(root.foreground, 0.14)
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        // Inline enum trigger chip (only when prompt has enum)
+        Rectangle {
+          visible: root.primaryEnum !== null
+          height: Style.space(26)
+          width: enumChipRow.implicitWidth + Style.space(12)
+          radius: Style.space(5)
+          color: enumChipMouse.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"
+
+          Row {
+            id: enumChipRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: root.primaryEnum ? root.primaryEnum.label : ""
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: Util.alpha(root.foreground, 0.72)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: enumKeyText.implicitWidth + Style.space(10)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.08)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                id: enumKeyText
+                anchors.centerIn: parent
+                text: "Tab"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: Util.alpha(root.foreground, 0.62)
+              }
+            }
+          }
+
+          MouseArea {
+            id: enumChipMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.openPrimaryEnum()
+          }
+        }
+
+        Rectangle {
+          visible: root.activePrompt !== null
+          width: 1
+          height: Style.space(14)
+          color: Util.alpha(root.foreground, 0.14)
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        // Actions ^K
+        Rectangle {
+          height: Style.space(26)
+          width: actionsRow.implicitWidth + Style.space(12)
+          radius: Style.space(5)
+          color: (actionPopover.opened || actionsMouse.containsMouse)
+            ? Util.alpha(root.foreground, 0.11)
+            : "transparent"
+
+          Row {
+            id: actionsRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: root.strings.t("common.actions")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: actionPopover.opened ? root.selectedText : Util.alpha(root.foreground, 0.78)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: actionsKey.implicitWidth + Style.space(12)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.08)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                id: actionsKey
+                anchors.centerIn: parent
+                text: "^K"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: actionPopover.opened ? root.selectedText : Util.alpha(root.foreground, 0.65)
+              }
+            }
+          }
+
+          MouseArea {
+            id: actionsMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              if (actionPopover.opened) actionPopover.close()
+              else root.openActions()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ActionPopover {
+    id: actionPopover
+    anchors.fill: parent
+    z: 20
+    background: root.background
+    foreground: root.foreground
+    border: root.border
+    selectedBackground: root.selectedBackground
+    selectedText: root.selectedText
+    fontFamily: root.fontFamily
+    onTriggered: function(actionId) { root.executeAction(actionId) }
+    onDismissed: {
+      actionPopover.close()
+      root.focusFilter()
     }
   }
 }
