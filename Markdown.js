@@ -62,34 +62,21 @@ function renderInlineHtml(rawText, codeColor, accentColor, monoFamily) {
   var accentHex = safeColorAttr(accentColor)
   var face = String(monoFamily || "").replace(/[^A-Za-z0-9 _-]/g, "").trim()
 
-  // Split around inline code spans (`...`) before applying emphasis so markdown
-  // symbols inside backticks stay literal.
-  var result = ""
-  var idx = 0
-  var len = src.length
-  while (idx < len) {
-    var tick = src.indexOf("`", idx)
-    if (tick === -1) {
-      result += formatNonCodeSpan(escapeHtml(src.slice(idx)), accentHex)
-      break
-    }
-    if (tick > idx) {
-      result += formatNonCodeSpan(escapeHtml(src.slice(idx, tick)), accentHex)
-    }
-    var closeTick = src.indexOf("`", tick + 1)
-    if (closeTick === -1) {
-      // Unclosed backtick (common mid-stream): render remainder safely as text
-      result += formatNonCodeSpan(escapeHtml(src.slice(tick)), accentHex)
-      break
-    }
-    var codeContent = escapeHtml(src.slice(tick + 1, closeTick))
-    var attrs = ""
-    if (face) attrs += ' face="' + face + '"'
-    if (codeHex) attrs += ' color="' + codeHex + '"'
-    result += "<font" + attrs + ">" + codeContent + "</font>"
-    idx = closeTick + 1
-  }
-  return result
+  // Protect code spans while formatting emphasis across their boundaries.
+  // Reserve NUL for internal placeholders so input cannot forge one.
+  var spans = []
+  var attrs = ""
+  if (face) attrs += ' face="' + face + '"'
+  if (codeHex) attrs += ' color="' + codeHex + '"'
+  var masked = src.replace(/\u0000/g, "\uFFFD").replace(/`([^`]*)`/g, function(_, code) {
+    var index = spans.length
+    spans.push("<font" + attrs + ">" + escapeHtml(code) + "</font>")
+    return "\u0000" + index + "\u0000"
+  })
+  var html = formatNonCodeSpan(escapeHtml(masked), accentHex)
+  return html.replace(/\u0000(\d+)\u0000/g, function(_, index) {
+    return spans[Number(index)]
+  })
 }
 
 function splitTableRow(line) {
