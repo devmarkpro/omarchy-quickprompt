@@ -13,7 +13,7 @@ QuickPrompt uses the coding agents you already have installed and signed into in
 - Inline dropdown placeholders in the picker. Pressing `Enter` runs immediately with your last choice, and pressing `Tab` opens the searchable dropdown in place so you can pick a language or tone and run in one step.
 - Live streaming Markdown output capped at a readable 640px measure (headings, lists, blockquotes, tables, fenced code blocks, and inline formatting), with natural RTL paragraph flow for Persian and Arabic, an optional `Ctrl+O` original text preview, copy as formatted Markdown or plain unformatted text, and an inline refinement field for follow-up tweaks before pasting.
 - An in-overlay prompt editor (`Ctrl+N` / `Ctrl+E`) to create, edit, and delete prompts, pick any installed Omarchy agent, and choose from models loaded dynamically for that agent.
-- A persistent background worker that keeps ACP-capable agents (`agy`, `opencode`) warm between runs while isolating each prompt in a fresh session, with streaming one-shot adapters for `claude`, `codex`, `pi`, `local`, and other Omarchy coding agents.
+- A persistent background worker that keeps ACP-capable agents (`agy`, `opencode`, `copilot`) warm between runs while isolating each prompt in a fresh session, with restricted streaming one-shot adapters for `claude`, `codex`, `pi`, and `local`.
 
 ## Install
 
@@ -79,8 +79,8 @@ Placeholders live directly in the prompt template, so creating a prompt with opt
 ## Agents, warm sessions, and paste safety
 
 - Each prompt defaults to whatever agent is active in `omarchy-default-agent` and updates automatically when you switch defaults. You can also pin a specific agent and model per prompt.
-- For `agy` and `opencode`, `worker/runner.py` keeps an ACP server warm in the background (with `--include-default-customizations=false` on `agy` to skip coding MCP servers) and creates a fresh `session/new` per run so past prompts never bleed into new ones. Idle warm servers stop after 20 minutes.
-- Tool permission requests from ACP servers are denied automatically so text-transform prompts never edit files or run shell commands.
+- For `agy`, `opencode`, and `copilot`, `worker/runner.py` keeps an ACP server warm in the background (`--include-default-customizations=false --sandbox` on `agy`, deny-all tool permissions on `opencode`, and `--available-tools "" --disable-builtin-mcps` on `copilot`) and creates a fresh `session/new` per run so past prompts never bleed into new ones. Idle warm servers stop after 20 minutes.
+- Every adapter passes prompt and captured text over stdin or JSON-RPC stdio (never CLI arguments), enforces text-only tool restrictions (read-only sandbox with shell/MCP tools disabled on `codex`, `--no-tools --no-mcp --no-extensions` on `pi`/`local`, `--tools "" --strict-mcp-config --permission-mode dontAsk` on `claude`, and automatic denial of ACP tool permission requests), and drains stdout and stderr concurrently with output caps and a 180-second deadline.
 - Model lists are cached in `~/.cache/omarchy/quickprompt/models.json` so the editor opens without blocking, then refreshed in the background.
 - On paste, QuickPrompt closes the overlay, waits for the recorded Hyprland window address to regain focus (up to 300 ms), and then dispatches `o.universal_paste`. If focus does not return, it keeps the output on the clipboard and sends a notification.
 - When context came from clipboard fallback rather than a primary selection, or when pasting multi-line text into a terminal window, `Enter` defaults to Copy (and trims trailing newlines for terminals) so you do not overwrite unrelated content or run unintended shell commands.

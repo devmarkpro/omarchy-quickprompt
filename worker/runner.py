@@ -1,31 +1,41 @@
 #!/usr/bin/env python3
 """Persistent stdio NDJSON worker for Omarchy QuickPrompt.
 
-Manages warm ACP/RPC agent servers (agy, opencode), streaming one-shot adapters
-(claude, codex, pi, local, and other Omarchy coding agents), cached dynamic
-model discovery, and follow-up refinements.
+Manages warm ACP/RPC agent servers (agy, opencode, copilot), streaming one-shot
+adapters (claude, codex, pi, local), cached dynamic model discovery, and
+follow-up refinements. Every adapter sends prompt text over stdin/stdio,
+enforces text-only tool restrictions, and drains stdout/stderr concurrently
+under explicit byte/character caps and a per-run deadline.
 """
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy" / "quickprompt"
 MODELS_CACHE_PATH = CACHE_DIR / "models.json"
 WORKDIR_PATH = CACHE_DIR / "workdir"
 
 IDLE_TIMEOUT_SEC = 20 * 60
+RUN_TIMEOUT_SEC = 180.0
 MAX_RESULT_CHARS = 250_000
+MAX_STDOUT_BYTES = 4 * 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
 MAX_ERROR_CHARS = 2_000
+
+OPENCODE_RESTRICTED_PERMISSION = json.dumps({"*": "deny"}, separators=(",", ":"))
+OPENCODE_RESTRICTED_CONFIG = json.dumps({"permission": {"*": "deny"}, "mcp": {}}, separators=(",", ":"))
 
 KNOWN_AGENTS: list[dict[str, Any]] = [
     {"id": "agy", "name": "Antigravity", "logo": "agy", "warm": True},
@@ -34,12 +44,11 @@ KNOWN_AGENTS: list[dict[str, Any]] = [
     {"id": "opencode", "name": "OpenCode", "logo": "opencode", "warm": True},
     {"id": "pi", "name": "Pi", "logo": "local", "warm": False},
     {"id": "local", "name": "Local Model", "logo": "local", "warm": False},
-    {"id": "cursor-agent", "name": "Cursor", "logo": "cursor", "warm": False},
-    {"id": "copilot", "name": "Copilot", "logo": "copilot", "warm": False},
-    {"id": "grok", "name": "Grok", "logo": "grok", "warm": False},
-    {"id": "kimi", "name": "Kimi", "logo": "kimi", "warm": False},
-    {"id": "qwen", "name": "Qwen", "logo": "qwen", "warm": False},
+    {"id": "copilot", "name": "Copilot", "logo": "copilot", "warm": True},
 ]
+
+SUPPORTED_AGENT_IDS: frozenset[str] = frozenset(entry["id"] for entry in KNOWN_AGENTS)
+ACP_AGENT_IDS: frozenset[str] = frozenset({"agy", "opencode", "copilot"})
 
 CLAUDE_DEFAULT_MODELS: list[dict[str, str]] = [
     {"id": "sonnet", "name": "Claude Sonnet"},
@@ -291,12 +300,120 @@ def compose_prompt(prompt: str, system: str) -> str:
     return f"Instructions: {sys_text}\n\n{body}"
 
 
-class AcpEngine:
-    """Manages a persistent ACP JSON-RPC stdio server (agy or opencode)."""
+def build_restricted_env(agent_id: str) -> dict[str, str] | None:
+    if agent_id == "opencode":
+        env = dict(os.environ)
+        env["OPENCODE_PERMISSION"] = OPENCODE_RESTRICTED_PERMISSION
+        env["OPENCODE_CONFIG_CONTENT"] = OPENCODE_RESTRICTED_CONFIG
+        return env
+    return None
 
-    def __init__(self, agent_id: str) -> None:
+
+def build_claude_command(model: str, system: str) -> list[str]:
+    cmd = [
+        "claude",
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--no-session-persistence",
+        "--setting-sources", "",
+        "--strict-mcp-config",
+        "--tools", "",
+        "--permission-mode", "dontAsk",
+        "--permission-prompts", "none",
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    if system.strip():
+        cmd.extend(["--system-prompt", system.strip()])
+    return cmd
+
+
+def build_codex_command(model: str) -> list[str]:
+    cmd = [
+        "codex",
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--sandbox", "read-only",
+        "--disable", "shell_tool",
+        "--disable", "unified_exec",
+        "-c", 'approval_policy="never"',
+        "-c", "mcp_servers={}",
+        "-c", 'web_search="disabled"',
+    ]
+    if model:
+        cmd.extend(["-m", model])
+    cmd.append("-")
+    return cmd
+
+
+def build_pi_command(model: str = "", local_overlay: tuple[str, str, str] | None = None) -> list[str]:
+    cmd = [
+        "pi",
+        "-p",
+        "--no-tools",
+        "--no-mcp",
+        "--no-session",
+        "--no-skills",
+        "--no-context-files",
+        "--no-extensions",
+    ]
+    if local_overlay is not None:
+        ext, provider, local_model = local_overlay
+        cmd.extend(["--extension", ext, "--provider", provider, "--model", local_model])
+    elif model:
+        cmd.extend(["--model", model])
+    return cmd
+
+
+def build_agy_print_command(model: str = "") -> list[str]:
+    cmd = [
+        "agy",
+        "--disable-slash-commands",
+        "--mode", "plan",
+        "--sandbox",
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    # Empty value tells agy print mode to read prompt text from stdin instead of argv.
+    cmd.extend(["--print", ""])
+    return cmd
+
+
+def build_opencode_run_command(model: str = "") -> list[str]:
+    cmd = ["opencode", "run"]
+    if model:
+        cmd.extend(["-m", model])
+    return cmd
+
+
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+class AcpEngine:
+    """Manages a persistent ACP JSON-RPC stdio server (agy, opencode, or copilot)."""
+
+    def __init__(self, agent_id: str, timeout: float = RUN_TIMEOUT_SEC) -> None:
         self.agent_id = agent_id
-        self.proc: subprocess.Popen[str] | None = None
+        self.timeout = timeout
+        self.proc: subprocess.Popen[bytes] | None = None
         self.lock = threading.Lock()
         self.req_id = 0
         self.last_used = 0.0
@@ -304,14 +421,29 @@ class AcpEngine:
         self.active_model: str = ""
         self.available_models: list[dict[str, str]] = []
         self._cancel_event = threading.Event()
-        self._stderr_lines: list[str] = []
+        self._stderr_buf = bytearray()
+        self._stderr_lock = threading.Lock()
+        self._stdout_buf = bytearray()
 
     def _command(self) -> list[str]:
         if self.agent_id == "agy":
-            return ["agy", "acp", "--include-default-customizations=false"]
+            return ["agy", "acp", "--include-default-customizations=false", "--sandbox"]
         if self.agent_id == "opencode":
             return ["opencode", "acp"]
+        if self.agent_id == "copilot":
+            return [
+                "copilot",
+                "--acp",
+                "--available-tools", "",
+                "--disable-builtin-mcps",
+                "--no-custom-instructions",
+                "--no-ask-user",
+                "--disallow-temp-dir",
+            ]
         raise RuntimeError(f"Unsupported ACP agent: {self.agent_id}")
+
+    def _env(self) -> dict[str, str] | None:
+        return build_restricted_env(self.agent_id)
 
     def _next_id(self) -> int:
         self.req_id += 1
@@ -320,30 +452,78 @@ class AcpEngine:
     def _send(self, payload: dict[str, Any]) -> None:
         if not self.proc or not self.proc.stdin:
             raise RuntimeError(f"{self.agent_id} ACP process is not running")
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        self.proc.stdin.write(data)
         self.proc.stdin.flush()
 
-    def _drain_stderr(self, proc: subprocess.Popen[str]) -> None:
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
         if not proc.stderr:
             return
         try:
-            for line in proc.stderr:
-                self._stderr_lines.append(line.rstrip())
-                if len(self._stderr_lines) > 40:
-                    self._stderr_lines = self._stderr_lines[-40:]
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    self._stderr_buf.extend(chunk)
+                    if len(self._stderr_buf) > MAX_STDERR_BYTES:
+                        del self._stderr_buf[: len(self._stderr_buf) - MAX_STDERR_BYTES]
         except OSError:
             pass
 
-    def _wait_response(self, expected_id: int, on_update=None) -> dict[str, Any]:
+    def _recent_stderr(self) -> str:
+        with self._stderr_lock:
+            text = self._stderr_buf.decode("utf-8", errors="replace")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        return "\n".join(lines[-5:])
+
+    def _readline_bounded(self, deadline: float, max_bytes_left: int) -> tuple[bytes | None, int]:
         if not self.proc or not self.proc.stdout:
             raise RuntimeError(f"{self.agent_id} ACP process is not running")
+        fd = self.proc.stdout.fileno()
         while True:
-            raw = self.proc.stdout.readline()
-            if not raw:
-                err = "\n".join(self._stderr_lines[-5:])
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._stdout_buf[: nl + 1])
+                del self._stdout_buf[: nl + 1]
+                return line, len(line)
+            if len(self._stdout_buf) >= max_bytes_left:
+                self.stop()
+                raise RuntimeError(f"{self.agent_id} ACP output exceeded {MAX_STDOUT_BYTES} bytes.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.cancel_active()
+                self.stop()
+                raise RuntimeError(f"Agent timed out after {int(self.timeout)}s.")
+            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
+            if not ready:
+                continue
+            chunk = os.read(fd, min(4096, max_bytes_left - len(self._stdout_buf)))
+            if not chunk:
+                if self._stdout_buf:
+                    line = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return line, len(line)
+                return None, 0
+            self._stdout_buf.extend(chunk)
+
+    def _wait_response(self, expected_id: int, on_update=None, deadline: float | None = None) -> dict[str, Any]:
+        if not self.proc or not self.proc.stdout:
+            raise RuntimeError(f"{self.agent_id} ACP process is not running")
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + self.timeout)
+        bytes_read = 0
+        while True:
+            remaining_bytes = MAX_STDOUT_BYTES - bytes_read
+            if remaining_bytes <= 0:
+                self.stop()
+                raise RuntimeError(f"{self.agent_id} ACP output exceeded {MAX_STDOUT_BYTES} bytes.")
+            raw_bytes, consumed = self._readline_bounded(effective_deadline, remaining_bytes)
+            bytes_read += consumed
+            if raw_bytes is None:
+                err = self._recent_stderr()
                 self.stop()
                 raise RuntimeError(err or f"{self.agent_id} ACP server closed unexpectedly.")
-            raw = raw.strip()
+            raw = raw_bytes.decode("utf-8", errors="replace").strip()
             if not raw:
                 continue
             try:
@@ -382,16 +562,18 @@ class AcpEngine:
             self.last_used = time.monotonic()
             return
         ensure_dirs()
-        self._stderr_lines = []
+        with self._stderr_lock:
+            self._stderr_buf.clear()
+        self._stdout_buf.clear()
         self.active_session_id = None
         proc = subprocess.Popen(
             self._command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             cwd=str(WORKDIR_PATH),
+            env=self._env(),
         )
         self.proc = proc
         threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
@@ -410,15 +592,15 @@ class AcpEngine:
         proc = self.proc
         self.proc = None
         self.active_session_id = None
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        self._stdout_buf.clear()
+        if proc:
+            _terminate_process(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def cancel_active(self) -> None:
         self._cancel_event.set()
@@ -442,6 +624,7 @@ class AcpEngine:
     ) -> tuple[str, str, bool]:
         with self.lock:
             self._cancel_event.clear()
+            deadline = time.monotonic() + self.timeout
             self.ensure_started()
 
             if not reuse_session or not self.active_session_id:
@@ -452,7 +635,7 @@ class AcpEngine:
                     "method": "session/new",
                     "params": {"cwd": str(WORKDIR_PATH), "mcpServers": []},
                 })
-                res = self._wait_response(new_id)
+                res = self._wait_response(new_id, deadline=deadline)
                 self.active_session_id = str(res.get("sessionId") or "")
                 models_info = res.get("models") or {}
                 avail = models_info.get("availableModels") or []
@@ -473,7 +656,7 @@ class AcpEngine:
                         "method": "session/set_model",
                         "params": {"sessionId": self.active_session_id, "modelId": model},
                     })
-                    self._wait_response(set_id)
+                    self._wait_response(set_id, deadline=deadline)
                     self.active_model = model
 
             sid = self.active_session_id
@@ -513,7 +696,7 @@ class AcpEngine:
                     "prompt": [{"type": "text", "text": prompt_text}],
                 },
             })
-            result = self._wait_response(prompt_id, on_update=handle_update)
+            result = self._wait_response(prompt_id, on_update=handle_update, deadline=deadline)
             self.last_used = time.monotonic()
             stop_reason = str(result.get("stopReason") or "")
             cancelled = self._cancel_event.is_set() or stop_reason == "cancelled"
@@ -527,7 +710,7 @@ class PromptWorker:
         self.cache_lock = threading.Lock()
         self.run_lock = threading.Lock()
         self.active_run_id: str | None = None
-        self.active_proc: subprocess.Popen[str] | None = None
+        self.active_proc: subprocess.Popen[bytes] | None = None
         self.active_acp: AcpEngine | None = None
         self.cancel_flag = threading.Event()
         self.last_context: dict[str, Any] = {}
@@ -617,7 +800,7 @@ class PromptWorker:
 
     def handle_prewarm(self, agent_id: str) -> None:
         target = (agent_id or "").strip() or read_default_agent()
-        if target not in ("agy", "opencode"):
+        if target not in ACP_AGENT_IDS:
             return
 
         def warm() -> None:
@@ -630,132 +813,267 @@ class PromptWorker:
 
         threading.Thread(target=warm, daemon=True).start()
 
-    def _run_claude(self, prompt: str, system: str, model: str, on_chunk) -> str:
-        cmd = [
-            "claude",
-            "-p",
-            "--output-format", "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--no-session-persistence",
-            "--setting-sources", "",
-            "--strict-mcp-config",
-            "--tools", "",
-        ]
-        if model:
-            cmd.extend(["--model", model])
-        if system.strip():
-            cmd.extend(["--system-prompt", system.strip()])
+    def _run_bounded_process(
+        self,
+        cmd: list[str],
+        on_data: Callable[[str], bool],
+        *,
+        stdin_text: str | None = None,
+        line_mode: bool = False,
+        env: dict[str, str] | None = None,
+        timeout: float = RUN_TIMEOUT_SEC,
+        max_stdout_bytes: int = MAX_STDOUT_BYTES,
+        max_stderr_bytes: int = MAX_STDERR_BYTES,
+    ) -> tuple[int, str, bool]:
+        """Run a subprocess with concurrent stdin/stderr pumping, byte caps, and a hard deadline.
 
+        Returns `(returncode, stderr_text, stopped_early)` where `stopped_early` is True
+        when reading stopped intentionally due to `on_data` returning False or hitting
+        `max_stdout_bytes`.
+        """
         ensure_dirs()
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             cwd=str(WORKDIR_PATH),
+            env=env,
         )
         self.active_proc = proc
-        assert proc.stdin and proc.stdout and proc.stderr
-        proc.stdin.write(prompt)
-        proc.stdin.close()
+        assert proc.stdout and proc.stderr
 
+        timed_out = threading.Event()
+        stderr_buf = bytearray()
+
+        def on_timeout() -> None:
+            timed_out.set()
+            _terminate_process(proc)
+
+        timer = threading.Timer(timeout, on_timeout)
+        timer.daemon = True
+        timer.start()
+
+        def drain_stderr() -> None:
+            assert proc.stderr
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    remaining = max_stderr_bytes - len(stderr_buf)
+                    if remaining > 0:
+                        stderr_buf.extend(chunk[:remaining])
+            except OSError:
+                pass
+
+        def feed_stdin() -> None:
+            assert proc.stdin
+            try:
+                if stdin_text:
+                    proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        stdin_thread: threading.Thread | None = None
+        if stdin_text is not None and proc.stdin is not None:
+            stdin_thread = threading.Thread(target=feed_stdin, daemon=True)
+            stdin_thread.start()
+
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        stdout_bytes = 0
+        line_buf = ""
+        stopped_early = False
+
+        try:
+            while True:
+                if self.cancel_flag.is_set() or timed_out.is_set():
+                    break
+                remaining_stdout = max_stdout_bytes - stdout_bytes
+                if remaining_stdout <= 0:
+                    stopped_early = True
+                    break
+                raw = proc.stdout.read(min(4096, remaining_stdout))
+                if not raw:
+                    break
+                stdout_bytes += len(raw)
+                decoded = decoder.decode(raw, final=False)
+                if not decoded:
+                    continue
+                if line_mode:
+                    line_buf += decoded
+                    while "\n" in line_buf:
+                        line, line_buf = line_buf.split("\n", 1)
+                        if not on_data(line):
+                            stopped_early = True
+                            break
+                    if stopped_early:
+                        break
+                else:
+                    if not on_data(decoded):
+                        stopped_early = True
+                        break
+
+            if not stopped_early and not self.cancel_flag.is_set() and not timed_out.is_set():
+                tail = decoder.decode(b"", final=True)
+                if line_mode:
+                    line_buf += tail
+                    if line_buf:
+                        if not on_data(line_buf):
+                            stopped_early = True
+                elif tail:
+                    if not on_data(tail):
+                        stopped_early = True
+        except BaseException:
+            _terminate_process(proc)
+            raise
+        finally:
+            timer.cancel()
+            if stopped_early or self.cancel_flag.is_set() or timed_out.is_set():
+                _terminate_process(proc)
+            try:
+                rc = proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                _terminate_process(proc)
+                rc = proc.poll() if proc.poll() is not None else -1
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            stderr_thread.join(timeout=1.0)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=1.0)
+            self.active_proc = None
+
+        stderr_text = stderr_buf.decode("utf-8", errors="replace")
+        if timed_out.is_set() and not self.cancel_flag.is_set():
+            raise RuntimeError(f"Agent timed out after {int(timeout)}s.")
+        return rc, stderr_text, stopped_early
+
+    def _run_claude(self, prompt: str, system: str, model: str, on_chunk) -> str:
+        cmd = build_claude_command(model, system)
         chunks: list[str] = []
+        total_chars = 0
         final_result = ""
-        for raw in proc.stdout:
-            if self.cancel_flag.is_set():
-                break
+
+        def append_text(piece: str) -> bool:
+            nonlocal total_chars
+            if not piece:
+                return True
+            remaining = MAX_RESULT_CHARS - total_chars
+            if remaining <= 0:
+                return False
+            truncated = len(piece) > remaining
+            if truncated:
+                piece = piece[:remaining]
+            chunks.append(piece)
+            total_chars += len(piece)
+            on_chunk(piece)
+            return total_chars < MAX_RESULT_CHARS
+
+        def handle_line(raw: str) -> bool:
+            nonlocal final_result
             raw = raw.strip()
             if not raw:
-                continue
+                return True
             try:
                 ev = json.loads(raw)
             except ValueError:
-                continue
+                return True
+            if not isinstance(ev, dict):
+                return True
             ev_type = ev.get("type")
             if ev_type == "stream_event":
                 inner = ev.get("event") or {}
-                if inner.get("type") == "content_block_delta":
+                if isinstance(inner, dict) and inner.get("type") == "content_block_delta":
                     delta = inner.get("delta") or {}
-                    if delta.get("type") == "text_delta":
-                        piece = str(delta.get("text") or "")
-                        if piece:
-                            chunks.append(piece)
-                            on_chunk(piece)
+                    if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                        return append_text(str(delta.get("text") or ""))
             elif ev_type == "result":
                 if ev.get("is_error"):
                     raise RuntimeError(str(ev.get("result") or "Claude returned an error"))
                 res_text = str(ev.get("result") or "")
                 if res_text and not chunks:
-                    chunks.append(res_text)
-                    on_chunk(res_text)
-                final_result = res_text
+                    append_text(res_text)
+                final_result = res_text[:MAX_RESULT_CHARS]
+            return True
 
-        stderr_text = proc.stderr.read()
-        rc = proc.wait()
-        self.active_proc = None
+        rc, stderr_text, stopped_early = self._run_bounded_process(
+            cmd,
+            handle_line,
+            stdin_text=prompt,
+            line_mode=True,
+        )
         if self.cancel_flag.is_set():
             return "".join(chunks)
-        if rc != 0 and not chunks:
+        if rc != 0 and not chunks and not stopped_early:
             raise RuntimeError(sanitize_error(stderr_text))
         return "".join(chunks) or final_result
 
     def _run_codex(self, prompt: str, system: str, model: str, on_chunk) -> str:
         full_prompt = compose_prompt(prompt, system)
-        cmd = ["codex", "exec", "--json", "--skip-git-repo-check"]
-        if model:
-            cmd.extend(["-m", model])
-        cmd.append("-")
-
-        ensure_dirs()
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            cwd=str(WORKDIR_PATH),
-        )
-        self.active_proc = proc
-        assert proc.stdin and proc.stdout and proc.stderr
-        proc.stdin.write(full_prompt)
-        proc.stdin.close()
-
+        cmd = build_codex_command(model)
         chunks: list[str] = []
-        for raw in proc.stdout:
-            if self.cancel_flag.is_set():
-                break
+        total_chars = 0
+
+        def append_text(piece: str) -> bool:
+            nonlocal total_chars
+            if not piece:
+                return True
+            remaining = MAX_RESULT_CHARS - total_chars
+            if remaining <= 0:
+                return False
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+            chunks.append(piece)
+            total_chars += len(piece)
+            on_chunk(piece)
+            return total_chars < MAX_RESULT_CHARS
+
+        def handle_line(raw: str) -> bool:
             raw = raw.strip()
             if not raw:
-                continue
+                return True
             try:
                 ev = json.loads(raw)
             except ValueError:
-                continue
+                return True
+            if not isinstance(ev, dict):
+                return True
             item = ev.get("item") if isinstance(ev.get("item"), dict) else None
             if item and item.get("type") == "agent_message":
-                text = str(item.get("text") or "")
-                if text:
-                    chunks.append(text)
-                    on_chunk(text)
-            elif ev.get("type") == "error":
+                return append_text(str(item.get("text") or ""))
+            if ev.get("type") == "error":
                 raise RuntimeError(str(ev.get("message") or "Codex error"))
+            return True
 
-        stderr_text = proc.stderr.read()
-        rc = proc.wait()
-        self.active_proc = None
+        rc, stderr_text, stopped_early = self._run_bounded_process(
+            cmd,
+            handle_line,
+            stdin_text=full_prompt,
+            line_mode=True,
+        )
         if self.cancel_flag.is_set():
             return "".join(chunks)
-        if rc != 0 and not chunks:
+        if rc != 0 and not chunks and not stopped_early:
             raise RuntimeError(sanitize_error(stderr_text))
         return "".join(chunks)
 
     def _run_pi_or_local(self, agent_id: str, prompt: str, system: str, model: str, on_chunk) -> str:
         full_prompt = compose_prompt(prompt, system)
-        cmd = ["pi", "-p", "--no-mcp"]
+        local_overlay: tuple[str, str, str] | None = None
         if agent_id == "local":
             overlay_cmd = ["omarchy-models", "overlay", "pi"]
             if model:
@@ -764,74 +1082,69 @@ class PromptWorker:
             lines = [ln.strip() for ln in ov.stdout.splitlines() if ln.strip()]
             if ov.returncode != 0 or len(lines) < 3:
                 raise RuntimeError(sanitize_error(ov.stderr or "No local model is running."))
-            cmd.extend(["--extension", lines[0], "--provider", lines[1], "--model", lines[2]])
-        elif model:
-            cmd.extend(["--model", model])
-        cmd.append(full_prompt)
-        return self._run_plain_streaming(cmd, on_chunk)
+            local_overlay = (lines[0], lines[1], lines[2])
+        cmd = build_pi_command(model=model, local_overlay=local_overlay)
+        return self._run_plain_streaming(cmd, on_chunk, stdin_text=full_prompt)
 
-    def _run_plain_streaming(self, cmd: list[str], on_chunk, stdin_text: str | None = None) -> str:
-        ensure_dirs()
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            cwd=str(WORKDIR_PATH),
-        )
-        self.active_proc = proc
-        assert proc.stdout and proc.stderr
-        if stdin_text is not None and proc.stdin:
-            proc.stdin.write(stdin_text)
-            proc.stdin.close()
-
+    def _run_plain_streaming(
+        self,
+        cmd: list[str],
+        on_chunk,
+        stdin_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> str:
         chunks: list[str] = []
-        total = 0
-        while True:
-            if self.cancel_flag.is_set():
-                break
-            piece = proc.stdout.read(64)
-            if not piece:
-                break
-            if total < MAX_RESULT_CHARS:
-                piece = piece[: MAX_RESULT_CHARS - total]
-                chunks.append(piece)
-                total += len(piece)
-                on_chunk(piece)
+        total_chars = 0
 
-        stderr_text = proc.stderr.read()
-        rc = proc.wait()
-        self.active_proc = None
+        def handle_chunk(piece: str) -> bool:
+            nonlocal total_chars
+            if not piece:
+                return True
+            remaining = MAX_RESULT_CHARS - total_chars
+            if remaining <= 0:
+                return False
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+            chunks.append(piece)
+            total_chars += len(piece)
+            on_chunk(piece)
+            return total_chars < MAX_RESULT_CHARS
+
+        rc, stderr_text, stopped_early = self._run_bounded_process(
+            cmd,
+            handle_chunk,
+            stdin_text=stdin_text,
+            line_mode=False,
+            env=env,
+        )
         if self.cancel_flag.is_set():
             return "".join(chunks)
-        if rc != 0 and not chunks:
+        if rc != 0 and not chunks and not stopped_early:
             raise RuntimeError(sanitize_error(stderr_text))
         return "".join(chunks)
 
     def _run_generic(self, agent_id: str, prompt: str, system: str, model: str, on_chunk) -> str:
         full_prompt = compose_prompt(prompt, system)
         if agent_id == "opencode":
-            cmd = ["opencode", "run"]
-            if model:
-                cmd.extend(["-m", model])
-            cmd.append(full_prompt)
-            return self._run_plain_streaming(cmd, on_chunk)
+            cmd = build_opencode_run_command(model)
+            return self._run_plain_streaming(
+                cmd,
+                on_chunk,
+                stdin_text=full_prompt,
+                env=build_restricted_env("opencode"),
+            )
         if agent_id == "agy":
-            cmd = ["agy", "-p"]
-            if model:
-                cmd.extend(["--model", model])
-            cmd.append(full_prompt)
-            return self._run_plain_streaming(cmd, on_chunk)
+            cmd = build_agy_print_command(model)
+            return self._run_plain_streaming(cmd, on_chunk, stdin_text=full_prompt)
         if agent_id in ("pi", "local"):
             return self._run_pi_or_local(agent_id, prompt, system, model, on_chunk)
         if agent_id == "claude":
             return self._run_claude(prompt, system, model, on_chunk)
         if agent_id == "codex":
             return self._run_codex(prompt, system, model, on_chunk)
-        cmd = [agent_id, "-p", full_prompt]
-        return self._run_plain_streaming(cmd, on_chunk)
+        raise RuntimeError(
+            f"Unsupported agent '{agent_id}': no verified text-only stdin adapter is available."
+        )
 
     def _execute_run(
         self,
@@ -850,7 +1163,7 @@ class PromptWorker:
             self.active_acp = None
             self.active_proc = None
 
-            use_acp = agent_id in ("agy", "opencode")
+            use_acp = agent_id in ACP_AGENT_IDS
             emit({
                 "event": "started",
                 "runId": run_id,
@@ -878,9 +1191,9 @@ class PromptWorker:
                             on_chunk=send_chunk,
                         )
                     except Exception:
-                        if is_refine:
+                        if is_refine or agent_id == "copilot":
                             raise
-                        # Fall back cleanly to one-shot print mode if ACP fails to boot.
+                        # Fall back cleanly to restricted stdin print mode if ACP fails to boot.
                         self.active_acp = None
                         eng.stop()
                         output = self._run_generic(agent_id, prompt, system, model, send_chunk)

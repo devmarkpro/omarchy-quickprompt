@@ -6,9 +6,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 RUNNER_PATH = PLUGIN_DIR / "worker" / "runner.py"
@@ -101,6 +104,160 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("\x1b", cleaned)
         self.assertTrue(cleaned.startswith("Error: "))
         self.assertLessEqual(len(cleaned), self.runner.MAX_ERROR_CHARS + 3)
+
+    def test_adapter_commands_enforce_text_only_policy_and_omit_prompt_from_argv(self) -> None:
+        secret = "SENSITIVE_CLIPBOARD_SELECTION_9941"
+
+        claude_cmd = self.runner.build_claude_command("sonnet", "Return only text.")
+        self.assertIn("--tools", claude_cmd)
+        self.assertEqual(claude_cmd[claude_cmd.index("--tools") + 1], "")
+        self.assertIn("--strict-mcp-config", claude_cmd)
+        self.assertIn("--permission-mode", claude_cmd)
+        self.assertEqual(claude_cmd[claude_cmd.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn("--permission-prompts", claude_cmd)
+        self.assertEqual(claude_cmd[claude_cmd.index("--permission-prompts") + 1], "none")
+
+        codex_cmd = self.runner.build_codex_command("o3")
+        self.assertEqual(codex_cmd[-1], "-")
+        self.assertIn("--sandbox", codex_cmd)
+        self.assertEqual(codex_cmd[codex_cmd.index("--sandbox") + 1], "read-only")
+        self.assertIn("--ephemeral", codex_cmd)
+        self.assertIn("shell_tool", codex_cmd)
+        self.assertIn("unified_exec", codex_cmd)
+        self.assertIn('approval_policy="never"', codex_cmd)
+        self.assertIn("mcp_servers={}", codex_cmd)
+        self.assertIn('web_search="disabled"', codex_cmd)
+
+        pi_cmd = self.runner.build_pi_command(model="anthropic/claude")
+        for flag in ("--no-tools", "--no-mcp", "--no-session", "--no-skills", "--no-context-files", "--no-extensions"):
+            self.assertIn(flag, pi_cmd)
+
+        local_cmd = self.runner.build_pi_command(local_overlay=("/ext.js", "local", "qwen"))
+        self.assertIn("--no-tools", local_cmd)
+        self.assertIn("--no-extensions", local_cmd)
+        self.assertIn("--extension", local_cmd)
+
+        agy_print_cmd = self.runner.build_agy_print_command("gemini")
+        self.assertIn("--disable-slash-commands", agy_print_cmd)
+        self.assertIn("--sandbox", agy_print_cmd)
+        self.assertIn("--mode", agy_print_cmd)
+        self.assertEqual(agy_print_cmd[agy_print_cmd.index("--mode") + 1], "plan")
+        self.assertEqual(agy_print_cmd[-2:], ["--print", ""])
+
+        agy_acp_cmd = self.runner.AcpEngine("agy")._command()
+        self.assertIn("--include-default-customizations=false", agy_acp_cmd)
+        self.assertIn("--sandbox", agy_acp_cmd)
+
+        opencode_env = self.runner.build_restricted_env("opencode")
+        self.assertIsNotNone(opencode_env)
+        assert opencode_env is not None
+        self.assertEqual(json.loads(opencode_env["OPENCODE_PERMISSION"]), {"*": "deny"})
+        self.assertEqual(json.loads(opencode_env["OPENCODE_CONFIG_CONTENT"]), {"permission": {"*": "deny"}, "mcp": {}})
+
+        copilot_acp_cmd = self.runner.AcpEngine("copilot")._command()
+        self.assertIn("--available-tools", copilot_acp_cmd)
+        self.assertEqual(copilot_acp_cmd[copilot_acp_cmd.index("--available-tools") + 1], "")
+        self.assertIn("--disable-builtin-mcps", copilot_acp_cmd)
+        self.assertIn("--no-custom-instructions", copilot_acp_cmd)
+
+        worker = self.runner.PromptWorker()
+        try:
+            for agent_id in ("pi", "opencode", "agy"):
+                captured: dict[str, object] = {}
+
+                def fake_plain(cmd, on_chunk, stdin_text=None, env=None):
+                    captured["cmd"] = cmd
+                    captured["stdin_text"] = stdin_text
+                    captured["env"] = env
+                    return "ok"
+
+                with mock.patch.object(worker, "_run_plain_streaming", side_effect=fake_plain):
+                    worker._run_generic(agent_id, f"Summarize: {secret}", "Return text.", "m1", lambda _: None)
+
+                cmd_list = captured["cmd"]
+                assert isinstance(cmd_list, list)
+                self.assertTrue(all(secret not in str(arg) for arg in cmd_list), f"secret leaked in argv for {agent_id}")
+                self.assertIn(secret, str(captured["stdin_text"]))
+
+            with self.assertRaises(RuntimeError):
+                worker._run_generic("unknown-agent", f"Summarize: {secret}", "", "", lambda _: None)
+        finally:
+            worker.shutdown()
+
+    def test_bounded_process_drains_heavy_stderr_without_deadlock(self) -> None:
+        worker = self.runner.PromptWorker()
+        try:
+            script = (
+                "import sys\n"
+                "prompt = sys.stdin.read()\n"
+                "sys.stderr.write('E' * (256 * 1024))\n"
+                "sys.stderr.flush()\n"
+                "sys.stdout.write('OK:' + prompt)\n"
+                "sys.stdout.flush()\n"
+            )
+            received: list[str] = []
+            rc, stderr_text, stopped = worker._run_bounded_process(
+                [sys.executable, "-c", script],
+                lambda chunk: (received.append(chunk) or True),
+                stdin_text="hello-stdin",
+                line_mode=False,
+                timeout=10.0,
+                max_stderr_bytes=1024,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(stopped)
+            self.assertEqual("".join(received), "OK:hello-stdin")
+            self.assertEqual(len(stderr_text), 1024)
+        finally:
+            worker.shutdown()
+
+    def test_codex_enforces_result_char_cap(self) -> None:
+        worker = self.runner.PromptWorker()
+        try:
+            script = (
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "for _ in range(50):\n"
+                "    print(json.dumps({'item': {'type': 'agent_message', 'text': 'A' * 100}}), flush=True)\n"
+            )
+            streamed: list[str] = []
+            with mock.patch.object(self.runner, "MAX_RESULT_CHARS", 250), mock.patch.object(
+                self.runner, "build_codex_command", return_value=[sys.executable, "-c", script]
+            ):
+                out = worker._run_codex("prompt", "system", "", streamed.append)
+            self.assertEqual(len(out), 250)
+            self.assertEqual("".join(streamed), out)
+        finally:
+            worker.shutdown()
+
+    def test_bounded_process_enforces_stdout_byte_cap_and_deadline(self) -> None:
+        worker = self.runner.PromptWorker()
+        try:
+            # Byte cap terminates a noisy producer cleanly.
+            noisy_script = "import sys\nfor _ in range(500):\n    sys.stdout.write('X' * 1024)\n    sys.stdout.flush()\n"
+            got: list[str] = []
+            _, _, stopped = worker._run_bounded_process(
+                [sys.executable, "-c", noisy_script],
+                lambda chunk: (got.append(chunk) or True),
+                line_mode=False,
+                timeout=10.0,
+                max_stdout_bytes=4096,
+            )
+            self.assertTrue(stopped)
+            self.assertLessEqual(len("".join(got).encode("utf-8")), 4096)
+
+            # Deadline terminates a stalled producer promptly.
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                worker._run_bounded_process(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    lambda _: True,
+                    line_mode=False,
+                    timeout=0.4,
+                )
+            self.assertLess(time.monotonic() - t0, 5.0)
+        finally:
+            worker.shutdown()
 
 
 class PromptModelJsTests(unittest.TestCase):
