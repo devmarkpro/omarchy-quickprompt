@@ -259,6 +259,39 @@ class WorkerTests(unittest.TestCase):
         finally:
             worker.shutdown()
 
+    def test_acp_ensure_started_stops_process_on_initialize_error(self) -> None:
+        eng = self.runner.AcpEngine("agy")
+        stopped = []
+
+        class DummyProc:
+            stdin = None
+            stdout = None
+            stderr = None
+            terminated = False
+            def poll(self):
+                return 0 if self.terminated else None
+            def terminate(self):
+                self.terminated = True
+            def wait(self, timeout=None):
+                return 0
+
+        orig_popen = self.runner.subprocess.Popen
+        try:
+            self.runner.subprocess.Popen = lambda *a, **kw: DummyProc()
+            eng._send = lambda payload: None
+            eng._wait_response = lambda expected_id, on_update=None: (_ for _ in ()).throw(RuntimeError("init boom"))
+            orig_stop = eng.stop
+            def spy_stop():
+                stopped.append(True)
+                orig_stop()
+            eng.stop = spy_stop
+            with self.assertRaises(RuntimeError):
+                eng.ensure_started()
+            self.assertEqual(stopped, [True])
+            self.assertIsNone(eng.proc)
+        finally:
+            self.runner.subprocess.Popen = orig_popen
+
 
 class PromptModelJsTests(unittest.TestCase):
     def test_parse_inline_enum_and_text_placeholders(self) -> None:
