@@ -173,7 +173,8 @@ Column {
       spacing: Style.spacing.xs
 
       Repeater {
-        model: listCol.block && Array.isArray(listCol.block.items) ? listCol.block.items : []
+        // Qt can expose nested arrays as sequence objects. Repeater accepts both.
+        model: listCol.block.items || []
 
         Item {
           id: itemRow
@@ -271,7 +272,7 @@ Column {
             readonly property real colWidth: Math.max(Style.space(40), (width - spacing * (colCount - 1)) / colCount)
 
             Repeater {
-              model: Array.isArray(dataRow.modelData) ? dataRow.modelData : []
+              model: dataRow.modelData || []
               SafeMarkdownText {
                 required property var modelData
                 width: dataRow.colWidth
