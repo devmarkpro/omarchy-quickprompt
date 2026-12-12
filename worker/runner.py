@@ -578,14 +578,18 @@ class AcpEngine:
         self.proc = proc
         threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
 
-        init_id = self._next_id()
-        self._send({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {"protocolVersion": 1, "clientCapabilities": {}},
-        })
-        self._wait_response(init_id)
+        try:
+            init_id = self._next_id()
+            self._send({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}},
+            })
+            self._wait_response(init_id)
+        except Exception:
+            self.stop()
+            raise
         self.last_used = time.monotonic()
 
     def stop(self) -> None:

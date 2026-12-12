@@ -148,10 +148,8 @@ Item {
 
   function handleSharedKey(event, inRefineField) {
     if (actionPopover.opened) {
-      if (actionPopover.handleKey(event)) {
-        event.accepted = true
-        return true
-      }
+      actionPopover.handleKey(event)
+      event.accepted = true
       return true
     }
 

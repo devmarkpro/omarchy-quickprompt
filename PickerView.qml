@@ -310,7 +310,8 @@ Item {
       if (root.modalOpen) return
 
       if (actionPopover.opened) {
-        if (actionPopover.handleKey(event)) event.accepted = true
+        actionPopover.handleKey(event)
+        event.accepted = true
         return
       }
 
@@ -567,14 +568,14 @@ Item {
       color: Util.alpha(root.foreground, 0.03)
       z: 10
 
-      Row {
+      Flow {
         id: enumRow
         anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.right: tabArgHint.left
         anchors.verticalCenter: parent.verticalCenter
         anchors.leftMargin: Style.space(16)
-        anchors.rightMargin: Style.space(16)
-        spacing: Style.space(12)
+        anchors.rightMargin: Style.space(12)
+        spacing: Style.space(10)
 
         Repeater {
           id: enumRepeater
@@ -590,7 +591,6 @@ Item {
             function close() { dropdown.close() }
 
             spacing: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
 
             PlainText {
               anchors.verticalCenter: parent.verticalCenter
@@ -604,7 +604,7 @@ Item {
 
             SearchableDropdown {
               id: dropdown
-              width: Style.space(180)
+              width: Style.space(168)
               showLabel: false
               options: enumSlot.modelData.options
               value: (root.service && root.activePrompt)
@@ -637,6 +637,7 @@ Item {
       }
 
       PlainText {
+        id: tabArgHint
         anchors.right: parent.right
         anchors.rightMargin: Style.space(16)
         anchors.verticalCenter: parent.verticalCenter
