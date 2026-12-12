@@ -394,6 +394,15 @@ class SyncBindingsTests(unittest.TestCase):
 
 
 class MarkdownJsTests(unittest.TestCase):
+    def test_bold_around_inline_code(self):
+        for phrase in ("try + noun / -ing", "try + to + verb", "**literal**"):
+            text = f"**`{phrase}`** = meaning"
+            html = run_markdown_js(f'renderInlineHtml({json.dumps(text)}, "#ffaa00")')
+            self.assertEqual(html, f'<b><font color="#ffaa00">{phrase}</font></b> = meaning')
+        text = "**Key phrase: `a < b`**"
+        html = run_markdown_js(f'renderInlineHtml({json.dumps(text)})')
+        self.assertEqual(html, "<b>Key phrase: <font>a &lt; b</font></b>")
+
     def test_parse_blocks_handles_markdown_and_streaming_fences(self) -> None:
         sample = (
             "# Title\n\n"
