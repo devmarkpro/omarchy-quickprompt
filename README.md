@@ -8,7 +8,7 @@ QuickPrompt uses the coding agents you already have installed and signed into in
 
 ## What you get
 
-- A split-pane overlay (`875x600`, matching Omarchy's clipboard manager) with fuzzy prompt search on the left and a live inspector plus captured selection preview on the right.
+- A compact single-column Raycast-style command bar (`740x480`, expanding smoothly to `760x560` for streaming results and the prompt editor) with fuzzy search, header selection pill, collapsible context/template drawers (`Ctrl+O` / `Ctrl+I`), and a keyboard-navigable `Actions` popover (`Ctrl+K`).
 - Seven starter prompts ready out of the box: Translate, Fix Grammar, Make Concise, Make It a Tweet, Explain Simply, Change Tone, and Ask Anything.
 - Inline dropdown placeholders in the picker. Pressing `Enter` runs immediately with your last choice, and pressing `Tab` opens the searchable dropdown in place so you can pick a language or tone and run in one step.
 - Live streaming Markdown output capped at a readable 640px measure (headings, lists, blockquotes, tables, fenced code blocks, and inline formatting), with natural RTL paragraph flow for Persian and Arabic, an optional `Ctrl+O` original text preview, copy as formatted Markdown or plain unformatted text, and an inline refinement field for follow-up tweaks before pasting.
@@ -50,17 +50,19 @@ The prompt editor also has a copy-keybind button in its header that puts the `o.
 
 | Context | Key | Action |
 | --- | --- | --- |
-| Picker | `Up` / `Down` or `Ctrl+J` / `Ctrl+K` | Move selection |
+| Picker | `Up` / `Down` or `Ctrl+J` | Move selection |
 | Picker | `Enter` | Run highlighted prompt |
 | Picker | `1`–`9` (empty search) or `Alt+1`–`9` / `Ctrl+1`–`9` | Quick-run the 1st–9th prompt in the list |
 | Picker | `Tab` | Change inline dropdown option (language, tone) and run |
+| Picker | `Ctrl+K` | Open Actions popover |
+| Picker | `Ctrl+O` / `Ctrl+I` | Toggle selection/clipboard preview or prompt template inspection |
 | Picker | `Ctrl+Tab` | Switch context between primary selection and clipboard |
 | Picker | `Ctrl+N` / `Ctrl+E` / `Delete` | New, edit, or delete prompt |
 | Result | `Enter` (empty refine field) | Paste into previous window (or copy when paste is unsafe) |
 | Result | `Enter` (with text) | Send a follow-up refinement to the active session |
 | Result | `Shift+Enter` or `Ctrl+C` | Copy formatted Markdown to clipboard and close |
 | Result | `Ctrl+Shift+C` | Copy unformatted plain text to clipboard and close |
-| Result | `Tab` / `Shift+Tab` (and `Left` / `Right` on buttons) | Cycle focus across the refine field, action buttons, and original toggle |
+| Result | `Ctrl+K` | Open Actions popover |
 | Result | `Ctrl+R` | Regenerate |
 | Result | `Ctrl+O` | Toggle original selection comparison |
 | Studio | `Tab` / `Shift+Tab` | Move focus across every field, dropdown, toggle, and button |

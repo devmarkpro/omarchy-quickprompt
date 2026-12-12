@@ -5,6 +5,7 @@ import qs.Ui
 import "PromptModel.js" as PromptModel
 import "Markdown.js" as Markdown
 
+// Raycast-style AI Command streaming result view.
 Item {
   id: root
 
@@ -13,11 +14,10 @@ Item {
   property color background: Commons.Color.menu.background
   property color foreground: Commons.Color.menu.text
   property color border: Commons.Color.menu.border
+  property color selectedBackground: Commons.Color.menu.selectedBackground
   property color selectedText: Commons.Color.menu.selectedText
   property string fontFamily: Style.font.menuFamily
-  property int innerRadius: Math.min(Style.cornerRadius, Style.space(6))
-  property int headerHeight: Math.max(Style.space(34), Style.font.title + Style.spacing.controlPaddingY * 2)
-  property int contentSpacing: Style.spacing.md
+  property int innerRadius: Math.min(Style.cornerRadius, Style.space(7))
 
   property bool originalExpanded: false
   property bool userScrolledUp: false
@@ -45,6 +45,7 @@ Item {
   function prepare() {
     originalExpanded = false
     userScrolledUp = false
+    actionPopover.close()
     refineField.text = ""
     resultFlick.contentY = 0
     focusActiveControl()
@@ -91,62 +92,69 @@ Item {
     else executeCopy()
   }
 
-  function focusableControls() {
+  function buildActions() {
     var list = []
-    if (refineField.visible && refineField.enabled) list.push(refineField)
-    if (stopBtn.visible && stopBtn.enabled) list.push(stopBtn)
-    if (retryBtn.visible && retryBtn.enabled) list.push(retryBtn)
-    if (copyPlainBtn.visible && copyPlainBtn.enabled) list.push(copyPlainBtn)
-    if (copyMdBtn.visible && copyMdBtn.enabled) list.push(copyMdBtn)
-    if (primaryBtn.visible && primaryBtn.enabled) list.push(primaryBtn)
-    if (origToggleBtn.visible && origToggleBtn.enabled) list.push(origToggleBtn)
+    if (isRunning) {
+      list.push({ id: "stop", icon: "󰓛", label: strings.t("result.stop"), shortcut: "Esc", destructive: true })
+    } else {
+      if (hasResult) {
+        if (safeToPaste) {
+          list.push({ id: "paste", icon: "󰆒", label: strings.t("result.paste"), shortcut: "↵" })
+        }
+        list.push({ id: "copy", icon: "󰆏", label: strings.t("result.actionCopyMarkdown"), shortcut: safeToPaste ? "^C" : "↵" })
+        list.push({ id: "copy-plain", icon: "󰦨", label: strings.t("result.copyPlain"), shortcut: "^⇧C" })
+      }
+      list.push({ id: "retry", icon: "󰑐", label: strings.t("result.retry"), shortcut: "^R" })
+    }
+    if (hasOriginal) {
+      list.push({
+        id: "toggle-original",
+        icon: "󰈈",
+        label: originalExpanded ? strings.t("result.actionHideOriginal") : strings.t("result.actionShowOriginal"),
+        shortcut: "^O"
+      })
+    }
+    list.push({ id: "back", icon: "←", label: strings.t("input.back"), shortcut: "Esc" })
     return list
   }
 
-  function focusableActionButtons() {
-    var list = []
-    if (stopBtn.visible && stopBtn.enabled) list.push(stopBtn)
-    if (retryBtn.visible && retryBtn.enabled) list.push(retryBtn)
-    if (copyPlainBtn.visible && copyPlainBtn.enabled) list.push(copyPlainBtn)
-    if (copyMdBtn.visible && copyMdBtn.enabled) list.push(copyMdBtn)
-    if (primaryBtn.visible && primaryBtn.enabled) list.push(primaryBtn)
-    return list
+  function openActions() {
+    actionPopover.open(buildActions())
   }
 
-  function cycleFocus(delta) {
-    var list = focusableControls()
-    if (list.length === 0) return false
-    var current = -1
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].activeFocus) {
-        current = i
-        break
-      }
+  function executeAction(actionId) {
+    if (actionId === "stop") {
+      if (service) service.cancelRun()
+    } else if (actionId === "paste") {
+      executePaste()
+      return
+    } else if (actionId === "copy") {
+      executeCopy()
+      return
+    } else if (actionId === "copy-plain") {
+      executeCopyPlain()
+      return
+    } else if (actionId === "retry") {
+      if (service) service.regenerate()
+    } else if (actionId === "toggle-original") {
+      originalExpanded = !originalExpanded
+    } else if (actionId === "back") {
+      if (isRunning && service) service.cancelRun()
+      backRequested()
+      return
     }
-    var nextIdx = current === -1
-      ? (delta > 0 ? 0 : list.length - 1)
-      : (current + delta + list.length) % list.length
-    list[nextIdx].forceActiveFocus()
-    return true
-  }
-
-  function cycleActionButton(delta) {
-    var list = focusableActionButtons()
-    if (list.length === 0) return false
-    var current = -1
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].activeFocus) {
-        current = i
-        break
-      }
-    }
-    if (current === -1) return false
-    var nextIdx = (current + delta + list.length) % list.length
-    list[nextIdx].forceActiveFocus()
-    return true
+    focusActiveControl()
   }
 
   function handleSharedKey(event, inRefineField) {
+    if (actionPopover.opened) {
+      if (actionPopover.handleKey(event)) {
+        event.accepted = true
+        return true
+      }
+      return true
+    }
+
     var ctrl = !!(event.modifiers & Qt.ControlModifier)
     var shift = !!(event.modifiers & Qt.ShiftModifier)
 
@@ -155,13 +163,8 @@ Item {
       event.accepted = true
       return true
     }
-    if (event.key === Qt.Key_Tab) {
-      root.cycleFocus(1)
-      event.accepted = true
-      return true
-    }
-    if (event.key === Qt.Key_Backtab) {
-      root.cycleFocus(-1)
+    if (ctrl && event.key === Qt.Key_K) {
+      root.openActions()
       event.accepted = true
       return true
     }
@@ -207,16 +210,6 @@ Item {
         return true
       }
     }
-    if (!inRefineField) {
-      if (event.key === Qt.Key_Left && root.cycleActionButton(-1)) {
-        event.accepted = true
-        return true
-      }
-      if (event.key === Qt.Key_Right && root.cycleActionButton(1)) {
-        event.accepted = true
-        return true
-      }
-    }
     return false
   }
 
@@ -241,8 +234,13 @@ Item {
     userScrolledUp = (maxY - nextY) > Style.space(24)
   }
 
-  // Explicit Esc ladder: cancel stream (stay) -> clear refine field -> back to picker
+  // Esc ladder: close actions -> cancel stream -> clear refine -> back to picker
   function handleEscape() {
+    if (actionPopover.opened) {
+      actionPopover.close()
+      focusActiveControl()
+      return true
+    }
     if (isRunning) {
       if (service) service.cancelRun()
       focusActiveControl()
@@ -287,34 +285,62 @@ Item {
 
   Column {
     anchors.fill: parent
-    spacing: root.contentSpacing
+    spacing: 0
 
-    // Top header: muted "Prompts /" + prompt title + agent mark & status dot
+    // 1. Top Header Bar (50px)
     Item {
+      id: topBar
       width: parent.width
-      height: root.headerHeight
+      height: Style.space(50)
 
       Row {
         anchors.left: parent.left
-        anchors.right: statusMeta.left
-        anchors.rightMargin: Style.spacing.lg
+        anchors.leftMargin: Style.space(12)
+        anchors.right: statusRight.left
+        anchors.rightMargin: Style.space(12)
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.spacing.md
+        spacing: Style.space(8)
 
-        PlainText {
+        Rectangle {
+          width: Style.space(28)
+          height: Style.space(28)
+          radius: Style.space(6)
+          color: backMouse.containsMouse ? Util.alpha(root.foreground, 0.10) : "transparent"
           anchors.verticalCenter: parent.verticalCenter
-          text: root.strings.t("app.prompts") + " /"
-          color: Util.alpha(root.foreground, 0.55)
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.heading
+
+          PlainText {
+            anchors.centerIn: parent
+            text: "←"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.heading
+            color: root.foreground
+          }
 
           MouseArea {
+            id: backMouse
             anchors.fill: parent
+            hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: {
               if (root.isRunning && root.service) root.service.cancelRun()
               root.backRequested()
             }
+          }
+        }
+
+        Rectangle {
+          width: Style.space(24)
+          height: Style.space(24)
+          radius: Style.space(6)
+          color: Util.alpha(root.selectedText, 0.14)
+          anchors.verticalCenter: parent.verticalCenter
+
+          PlainText {
+            anchors.centerIn: parent
+            text: (root.service && root.service.activePrompt) ? (root.service.activePrompt.icon || "󰭹") : "󰭹"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            color: root.selectedText
           }
         }
 
@@ -324,15 +350,17 @@ Item {
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.heading
+          font.bold: true
           elide: Text.ElideRight
         }
       }
 
       Row {
-        id: statusMeta
+        id: statusRight
         anchors.right: parent.right
+        anchors.rightMargin: Style.space(14)
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.spacing.md
+        spacing: Style.space(8)
 
         readonly property string agentId: root.service ? root.service.activeAgent : ""
         readonly property string modelName: {
@@ -340,124 +368,158 @@ Item {
           return PromptModel.modelDisplayName(root.service.activeModel, root.service.modelsFor(agentId))
         }
 
-        // Static accent dot when animations are disabled; gentle pulse when streaming.
+        // Status pill (pulse dot + agent/model + elapsed)
+        Row {
+          spacing: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+
+          Rectangle {
+            visible: root.isRunning
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(6)
+            height: Style.space(6)
+            radius: Math.round(width / 2)
+            color: root.selectedText
+            opacity: 1.0
+
+            SequentialAnimation on opacity {
+              running: root.isRunning && !Style.reduceMotion
+              loops: Animation.Infinite
+              NumberAnimation { from: 1.0; to: 0.3; duration: Style.duration(600); easing.type: Easing.OutCubic }
+              NumberAnimation { from: 0.3; to: 1.0; duration: Style.duration(600); easing.type: Easing.OutCubic }
+            }
+          }
+
+          AgentMark {
+            anchors.verticalCenter: parent.verticalCenter
+            logoId: PromptModel.agentLogoId(statusRight.agentId, root.service ? root.service.installedAgents : [])
+            markSize: Style.space(12)
+            inkColor: root.foreground
+          }
+
+          PlainText {
+            anchors.verticalCenter: parent.verticalCenter
+            text: {
+              var aName = PromptModel.agentDisplayName(statusRight.agentId, root.service ? root.service.installedAgents : [])
+              var base = statusRight.modelName ? (aName + " · " + statusRight.modelName) : aName
+              return base + " · " + root.formattedElapsed
+            }
+            color: Util.alpha(root.foreground, 0.65)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        // Original text toggle pill [Original ^O]
         Rectangle {
-          id: statusDot
-          visible: root.isRunning
+          visible: root.hasOriginal
+          height: Style.space(24)
+          width: origPillRow.implicitWidth + Style.space(14)
+          radius: Style.space(6)
+          color: (root.originalExpanded || origPillMouse.containsMouse)
+            ? Util.alpha(root.selectedText, 0.16)
+            : Util.alpha(root.foreground, 0.07)
+          border.width: 1
+          border.color: root.originalExpanded
+            ? Util.alpha(root.selectedText, 0.45)
+            : Util.alpha(root.foreground, 0.10)
           anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(6)
-          height: Style.space(6)
-          radius: width / 2
-          color: root.selectedText
-          opacity: 1.0
 
-          SequentialAnimation on opacity {
-            running: root.isRunning && !Style.reduceMotion
-            loops: Animation.Infinite
-            NumberAnimation { from: 1.0; to: 0.3; duration: Style.duration(600); easing.type: Easing.OutCubic }
-            NumberAnimation { from: 0.3; to: 1.0; duration: Style.duration(600); easing.type: Easing.OutCubic }
+          Row {
+            id: origPillRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: root.strings.t("result.original")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: root.originalExpanded ? root.selectedText : Util.alpha(root.foreground, 0.78)
+            }
+            PlainText {
+              text: "^O"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: root.originalExpanded ? Util.alpha(root.selectedText, 0.8) : Util.alpha(root.foreground, 0.5)
+            }
           }
-        }
 
-        AgentMark {
-          anchors.verticalCenter: parent.verticalCenter
-          logoId: PromptModel.agentLogoId(parent.agentId, root.service ? root.service.installedAgents : [])
-          markSize: Style.space(13)
-          inkColor: root.foreground
-        }
-
-        PlainText {
-          anchors.verticalCenter: parent.verticalCenter
-          text: {
-            var aName = PromptModel.agentDisplayName(parent.agentId, root.service ? root.service.installedAgents : [])
-            var base = parent.modelName ? (aName + " · " + parent.modelName) : aName
-            return base + " · " + root.formattedElapsed
+          MouseArea {
+            id: origPillMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.originalExpanded = !root.originalExpanded
           }
-          color: Util.alpha(root.foreground, 0.72)
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
         }
       }
     }
 
     Rectangle {
       width: parent.width
-      height: Style.normalBorderWidth
-      color: Util.alpha(root.border, 0.28)
+      height: 1
+      color: Util.alpha(root.foreground, 0.10)
     }
 
-    // Main stage: optional original strip + 640px-measure canvas + refine bar + actions
-    Item {
+    // Optional collapsible original source drawer (^O)
+    Rectangle {
+      id: originalDrawer
+      visible: root.hasOriginal && root.originalExpanded
       width: parent.width
-      height: parent.height - root.headerHeight - root.contentSpacing * 2 - Style.normalBorderWidth
+      height: visible ? Math.min(Style.space(104), origText.implicitHeight + Style.space(22)) : 0
+      color: Util.alpha(root.foreground, 0.035)
+      clip: true
 
-      // Collapsible original source strip (Ctrl+O)
-      Column {
-        id: originalBlock
-        visible: root.hasOriginal
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        spacing: Style.spacing.sm
+      Flickable {
+        anchors.fill: parent
+        anchors.leftMargin: Style.space(16)
+        anchors.rightMargin: Style.space(16)
+        anchors.topMargin: Style.space(10)
+        anchors.bottomMargin: Style.space(10)
+        contentWidth: width
+        contentHeight: origText.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
 
-        Button {
-          id: origToggleBtn
-          visible: root.hasOriginal
-          focusable: true
-          horizontalPadding: Style.spacing.sm
-          verticalPadding: Style.spacing.xxs
-          text: (root.originalExpanded ? "▾ " : "▸ ")
-            + root.strings.t("result.original") + " · "
-            + root.strings.tn("context.chars", root.originalText.length)
-              .arg(Commons.I18n.formatNumber(root.originalText.length))
-          foreground: Util.alpha(root.foreground, 0.72)
-          accent: root.selectedText
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          onClicked: root.originalExpanded = !root.originalExpanded
-          Keys.priority: Keys.BeforeItem
-          Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
-        }
-
-        Rectangle {
-          visible: root.originalExpanded
-          width: Math.min(parent.width, Style.space(640))
-          height: Math.min(Style.space(104), origText.implicitHeight + Style.space(18))
-          radius: root.innerRadius
-          color: Util.alpha(root.foreground, 0.06)
-          clip: true
-
-          Flickable {
-            anchors.fill: parent
-            anchors.margins: Style.space(9)
-            contentWidth: width
-            contentHeight: origText.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-
-            PlainText {
-              id: origText
-              width: parent.width
-              text: root.originalText
-              color: Util.alpha(root.foreground, 0.72)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-              lineHeight: 1.35
-            }
-          }
+        PlainText {
+          id: origText
+          width: parent.width
+          text: root.originalText
+          color: Util.alpha(root.foreground, 0.72)
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+          lineHeight: 1.35
         }
       }
+    }
 
-      // Result prose canvas (capped at 640px measure, no forced horizontalAlignment for RTL)
+    Rectangle {
+      visible: originalDrawer.visible
+      width: parent.width
+      height: 1
+      color: Util.alpha(root.foreground, 0.08)
+    }
+
+    // 2. Clean Centered Markdown Answer Canvas
+    Item {
+      id: canvasHost
+      width: parent.width
+      height: parent.height
+        - topBar.height
+        - 2
+        - footerBar.height
+        - refineStrip.height
+        - (originalDrawer.visible ? (originalDrawer.height + 1) : 0)
+      clip: true
+
       Flickable {
         id: resultFlick
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: originalBlock.visible ? originalBlock.bottom : parent.top
-        anchors.topMargin: originalBlock.visible ? Style.spacing.lg : Style.spacing.sm
-        anchors.bottom: bottomControls.top
-        anchors.bottomMargin: Style.spacing.lg
+        anchors.fill: parent
+        anchors.leftMargin: Style.space(20)
+        anchors.rightMargin: Style.space(20)
+        anchors.topMargin: Style.space(16)
+        anchors.bottomMargin: Style.space(12)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         contentWidth: width
@@ -475,10 +537,10 @@ Item {
 
         Column {
           id: canvasContent
-          width: Math.min(resultFlick.width, Style.space(640))
+          width: Math.min(resultFlick.width, Style.space(660))
+          anchors.horizontalCenter: parent.horizontalCenter
           spacing: Style.spacing.md
 
-          // Waiting placeholder before first token
           PlainText {
             visible: root.isRunning && !root.hasResult
             width: parent.width
@@ -488,7 +550,6 @@ Item {
             font.pixelSize: Style.font.subtitle
           }
 
-          // Streaming / final Markdown output (safe escaped StyledText + code/quote/list blocks)
           MarkdownView {
             visible: root.hasResult
             width: parent.width
@@ -500,7 +561,6 @@ Item {
             innerRadius: root.innerRadius
           }
 
-          // Cancelled note
           PlainText {
             visible: !root.isRunning && root.isCancelled && !root.errorText
             width: parent.width
@@ -510,7 +570,6 @@ Item {
             font.pixelSize: Style.font.caption
           }
 
-          // Clean native error presentation (no left accent bar)
           Column {
             visible: !root.isRunning && root.errorText.length > 0
             width: parent.width
@@ -549,16 +608,24 @@ Item {
           }
         }
       }
+    }
 
-      // Bottom area: single-focus refine field + safety notice + bottom-right actions
+    // Slim Follow-Up Refinement Strip
+    Item {
+      id: refineStrip
+      width: parent.width
+      height: (root.hasResult || root.isRunning) ? (refineCol.implicitHeight + Style.space(16)) : 0
+      visible: root.hasResult || root.isRunning
+
       Column {
-        id: bottomControls
+        id: refineCol
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        spacing: Style.spacing.md
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: Style.space(16)
+        anchors.rightMargin: Style.space(16)
+        spacing: Style.space(6)
 
-        // Quiet safety note when Enter defaults to Copy instead of Paste
         PlainText {
           visible: !root.isRunning && root.hasResult && !root.safeToPaste
           width: parent.width
@@ -571,10 +638,8 @@ Item {
           elide: Text.ElideRight
         }
 
-        // Single-focus refine input: empty Enter pastes/copies, text Enter refines
         TextField {
           id: refineField
-          visible: root.hasResult || root.isRunning
           enabled: !root.isRunning && root.hasResult
           width: parent.width
           foreground: root.foreground
@@ -595,125 +660,264 @@ Item {
             }
           }
         }
+      }
+    }
 
-        // Action row (quiet plain hints left, native Buttons right)
-        Item {
-          width: parent.width
-          height: Math.max(primaryBtn.implicitHeight, stopBtn.implicitHeight)
+    Rectangle {
+      width: parent.width
+      height: 1
+      color: Util.alpha(root.foreground, 0.10)
+    }
+
+    // 3. Raycast Bottom Action Bar (40px)
+    Item {
+      id: footerBar
+      width: parent.width
+      height: Style.space(40)
+
+      // Left: Stop (while running) or Regenerate ^R (when idle)
+      Rectangle {
+        anchors.left: parent.left
+        anchors.leftMargin: Style.space(12)
+        anchors.verticalCenter: parent.verticalCenter
+        height: Style.space(26)
+        width: leftActionRow.implicitWidth + Style.space(12)
+        radius: Style.space(5)
+        color: leftActionMouse.containsMouse
+          ? (root.isRunning ? Util.alpha(Commons.Color.urgent, 0.14) : Util.alpha(root.foreground, 0.08))
+          : "transparent"
+
+        Row {
+          id: leftActionRow
+          anchors.centerIn: parent
+          spacing: Style.space(6)
 
           PlainText {
-            anchors.left: parent.left
-            anchors.right: actionButtons.left
-            anchors.rightMargin: Style.spacing.lg
-            anchors.verticalCenter: parent.verticalCenter
-            text: {
-              if (root.isRunning) return "Esc " + root.strings.t("result.stop")
-              var hints = []
-              if (root.hasResult) {
-                hints.push(root.safeToPaste ? root.strings.t("result.hintPaste") : root.strings.t("result.hintCopyPrimary"))
-                hints.push(root.strings.t("result.hintCopyPlain"))
-              }
-              hints.push(root.strings.t("result.hintTabActions"))
-              hints.push(root.strings.t("result.hintRegenerate"))
-              if (root.hasOriginal) hints.push(root.strings.t("result.hintCompare"))
-              return hints.join("   ")
-            }
-            color: Util.alpha(root.foreground, 0.55)
+            text: root.isRunning ? root.strings.t("result.stop") : root.strings.t("result.retry")
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            elide: Text.ElideRight
+            font.pixelSize: Style.font.bodySmall
+            color: root.isRunning ? Commons.Color.urgent : Util.alpha(root.foreground, 0.68)
+            anchors.verticalCenter: parent.verticalCenter
           }
 
-          Row {
-            id: actionButtons
-            anchors.right: parent.right
+          Rectangle {
+            width: leftKeyLabel.implicitWidth + Style.space(10)
+            height: Style.space(18)
+            radius: Style.space(4)
+            color: Util.alpha(root.foreground, 0.08)
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.spacing.sm
 
-            Button {
-              id: stopBtn
-              visible: root.isRunning
-              focusable: true
-              text: root.strings.t("result.stop")
-              foreground: root.foreground
-              accent: Commons.Color.urgent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              onClicked: if (root.service) root.service.cancelRun()
-              Keys.priority: Keys.BeforeItem
-              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
+            PlainText {
+              id: leftKeyLabel
+              anchors.centerIn: parent
+              text: root.isRunning ? "Esc" : "^R"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: root.isRunning ? Commons.Color.urgent : Util.alpha(root.foreground, 0.60)
             }
+          }
+        }
 
-            Button {
-              id: retryBtn
-              visible: !root.isRunning
-              focusable: true
-              iconText: "󰑐"
-              text: root.strings.t("result.retry")
-              foreground: root.foreground
-              accent: root.selectedText
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              onClicked: if (root.service) root.service.regenerate()
-              Keys.priority: Keys.BeforeItem
-              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
-            }
-
-            Button {
-              id: copyPlainBtn
-              visible: !root.isRunning && root.hasResult
-              focusable: true
-              iconText: "󰦨"
-              text: root.strings.t("result.copyPlain")
-              tooltipText: root.strings.t("result.copyPlainTooltip")
-              foreground: root.foreground
-              accent: root.selectedText
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              onClicked: root.executeCopyPlain()
-              Keys.priority: Keys.BeforeItem
-              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
-            }
-
-            Button {
-              id: copyMdBtn
-              visible: !root.isRunning && root.hasResult && root.safeToPaste
-              focusable: true
-              iconText: "󰆏"
-              text: root.strings.t("result.copy")
-              tooltipText: root.strings.t("result.copyTooltip")
-              foreground: root.foreground
-              accent: root.selectedText
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              onClicked: root.executeCopy()
-              Keys.priority: Keys.BeforeItem
-              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
-            }
-
-            Button {
-              id: primaryBtn
-              visible: !root.isRunning && root.hasResult
-              focusable: true
-              selected: true
-              iconText: root.safeToPaste ? "󰆒" : "󰆏"
-              text: root.safeToPaste ? root.strings.t("result.paste") : root.strings.t("result.copy")
-              tooltipText: root.safeToPaste ? "" : root.strings.t("result.copyTooltip")
-              foreground: root.foreground
-              accent: root.selectedText
-              fontFamily: root.fontFamily
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              onClicked: root.executePrimary()
-              Keys.priority: Keys.BeforeItem
-              Keys.onPressed: function(event) { root.handleSharedKey(event, false) }
+        MouseArea {
+          id: leftActionMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: {
+            if (root.isRunning) {
+              if (root.service) root.service.cancelRun()
+            } else if (root.service) {
+              root.service.regenerate()
             }
           }
         }
       }
+
+      // Right: Paste/Copy ↵ | Copy ⇧↵ | Actions ^K
+      Row {
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(12)
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(6)
+
+        Rectangle {
+          visible: !root.isRunning && root.hasResult
+          height: Style.space(26)
+          width: primaryRow.implicitWidth + Style.space(14)
+          radius: Style.space(5)
+          color: primaryMouse.containsMouse ? root.selectedBackground : "transparent"
+
+          Row {
+            id: primaryRow
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+
+            PlainText {
+              text: root.safeToPaste ? root.strings.t("result.paste") : root.strings.t("result.copy")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              color: primaryMouse.containsMouse ? root.selectedText : root.foreground
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: Style.space(20)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.10)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                anchors.centerIn: parent
+                text: "↵"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: primaryMouse.containsMouse ? root.selectedText : Util.alpha(root.foreground, 0.72)
+              }
+            }
+          }
+
+          MouseArea {
+            id: primaryMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.executePrimary()
+          }
+        }
+
+        Rectangle {
+          visible: !root.isRunning && root.hasResult && root.safeToPaste
+          width: 1
+          height: Style.space(14)
+          color: Util.alpha(root.foreground, 0.14)
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Rectangle {
+          visible: !root.isRunning && root.hasResult && root.safeToPaste
+          height: Style.space(26)
+          width: copyRow.implicitWidth + Style.space(12)
+          radius: Style.space(5)
+          color: copyMouse.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"
+
+          Row {
+            id: copyRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: root.strings.t("result.copy")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: Util.alpha(root.foreground, 0.72)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: copyKey.implicitWidth + Style.space(12)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.08)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                id: copyKey
+                anchors.centerIn: parent
+                text: "⇧↵"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: Util.alpha(root.foreground, 0.62)
+              }
+            }
+          }
+
+          MouseArea {
+            id: copyMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.executeCopy()
+          }
+        }
+
+        Rectangle {
+          visible: !root.isRunning && root.hasResult
+          width: 1
+          height: Style.space(14)
+          color: Util.alpha(root.foreground, 0.14)
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
+        Rectangle {
+          height: Style.space(26)
+          width: actionsRow.implicitWidth + Style.space(12)
+          radius: Style.space(5)
+          color: (actionPopover.opened || actionsMouse.containsMouse)
+            ? Util.alpha(root.foreground, 0.11)
+            : "transparent"
+
+          Row {
+            id: actionsRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: root.strings.t("common.actions")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: actionPopover.opened ? root.selectedText : Util.alpha(root.foreground, 0.78)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: actionsKey.implicitWidth + Style.space(12)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.08)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                id: actionsKey
+                anchors.centerIn: parent
+                text: "^K"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: actionPopover.opened ? root.selectedText : Util.alpha(root.foreground, 0.65)
+              }
+            }
+          }
+
+          MouseArea {
+            id: actionsMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              if (actionPopover.opened) actionPopover.close()
+              else root.openActions()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  ActionPopover {
+    id: actionPopover
+    anchors.fill: parent
+    z: 20
+    background: root.background
+    foreground: root.foreground
+    border: root.border
+    selectedBackground: root.selectedBackground
+    selectedText: root.selectedText
+    fontFamily: root.fontFamily
+    onTriggered: function(actionId) { root.executeAction(actionId) }
+    onDismissed: {
+      actionPopover.close()
+      root.focusActiveControl()
     }
   }
 }
