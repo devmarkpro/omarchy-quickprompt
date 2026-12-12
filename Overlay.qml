@@ -74,6 +74,7 @@ Item {
     }
 
     if (resolvedService) {
+      resolvedService.prewarmDefault()
       resolvedService.captureContext()
     } else {
       finishOpenAfterCapture()
