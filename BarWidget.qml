@@ -6,8 +6,8 @@ import "PromptModel.js" as PromptModel
 BarWidget {
   id: root
   moduleName: "io.github.devmarkpro.quickprompt"
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   // Exposed for `omarchy agent look plugin --set previewRunning=true` inspection.
   property bool previewRunning: false
@@ -25,7 +25,7 @@ BarWidget {
     directory: Qt.resolvedUrl("i18n")
   }
 
-  WidgetButton {
+  BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
