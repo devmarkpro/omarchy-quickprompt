@@ -27,7 +27,7 @@ class MarkdownViewTests(unittest.TestCase):
                 (root / name).write_text(source)
             (root / "Theme.js").write_text("""
 var menu = { text: "white", border: "gray", selectedText: "yellow" }
-var font = { family: "monospace", menuFamily: "sans", subtitle: 14, body: 14, bodySmall: 12 }
+var font = { family: "monospace", menuFamily: "sans", heading: 18, title: 16, subtitle: 14, body: 14, bodySmall: 12, caption: 11 }
 var spacing = { md: 8, sm: 6, xs: 4 }
 var cornerRadius = 4
 var normalBorderWidth = 1
@@ -42,8 +42,13 @@ MarkdownView {
     width: 600
     sourceText: "**Examples**\n- first\n- second\n\n1. numbered\n\n| A | B |\n| --- | --- |\n| left | right |"
     function collect(item, result) {
-        if (item.rawText && item.height > 0 && item.width > 0)
-            result.push(item.rawText)
+        if ((item.rawText || item.richHtml) && item.height > 0 && item.width > 0) {
+            if (typeof item.getText === "function" && item.length > 0) {
+                result.push(item.getText(0, item.length).replace(/\u2029|\u2028/g, "\n"))
+            } else if (item.rawText) {
+                result.push(item.rawText)
+            }
+        }
         for (let child of item.children) collect(child, result)
     }
     Timer {
@@ -63,4 +68,5 @@ MarkdownView {
                 env=dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1"),
             )
             self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertIn("Rendered **Examples**|first|second|numbered|A|B|left|right", run.stderr)
+            for expected in ("Examples", "first", "second", "numbered", "A|B|left|right"):
+                self.assertIn(expected, run.stderr)

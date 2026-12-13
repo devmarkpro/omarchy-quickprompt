@@ -4,8 +4,10 @@ import qs.Commons as Commons
 import "Markdown.js" as Markdown
 
 // Theme-aware block Markdown renderer for QuickPrompt streaming and final output.
-// Uses SafeMarkdownText (escaped StyledText) for inline formatting and PlainText
-// for fenced code blocks so untrusted model output can never load remote resources.
+// Contiguous prose blocks (headings, paragraphs, lists) render in a unified
+// SafeMarkdownText (read-only TextEdit) so users can drag-select seamlessly
+// across them, while code blocks, blockquotes, and tables remain distinct cards
+// with selectable text and one-click code copy.
 Column {
   id: root
 
@@ -15,8 +17,40 @@ Column {
   property color accent: Commons.Color.menu.selectedText
   property string fontFamily: Style.font.menuFamily
   property int innerRadius: Math.min(Style.cornerRadius, Style.space(6))
+  property Item keyHandler: null
 
-  readonly property var blocks: Markdown.parseBlocks(sourceText)
+  property var activeSelectionEditor: null
+  readonly property string selectedText: (activeSelectionEditor && activeSelectionEditor.selectedText && activeSelectionEditor.selectedText.length > 0)
+    ? String(activeSelectionEditor.selectedText).replace(/\u2029|\u2028/g, "\n")
+    : ""
+  readonly property bool hasSelection: selectedText.length > 0
+
+  signal selectionActivated(var editor)
+  signal copySnippetRequested(string text)
+
+  function registerSelection(editor) {
+    if (activeSelectionEditor && activeSelectionEditor !== editor) {
+      try { activeSelectionEditor.deselect() } catch (e) {}
+    }
+    activeSelectionEditor = editor || null
+    if (editor) selectionActivated(editor)
+  }
+
+  function clearSelection() {
+    if (activeSelectionEditor) {
+      try { activeSelectionEditor.deselect() } catch (e) {}
+      activeSelectionEditor = null
+    }
+  }
+
+  onSourceTextChanged: {
+    // Drop stale editor reference if blocks rebuild during streaming/regeneration.
+    if (activeSelectionEditor && !activeSelectionEditor.selectedText) {
+      activeSelectionEditor = null
+    }
+  }
+
+  readonly property var blocks: Markdown.groupBlocksForRender(Markdown.parseBlocks(sourceText))
 
   spacing: Style.spacing.md
 
@@ -27,7 +61,7 @@ Column {
       id: blockWrap
       required property var modelData
 
-      readonly property string kind: modelData ? String(modelData.type || "paragraph") : "paragraph"
+      readonly property string kind: modelData ? String(modelData.type || "prose") : "prose"
 
       width: root.width
       height: blockLoader.item ? blockLoader.item.implicitHeight : 0
@@ -36,13 +70,11 @@ Column {
         id: blockLoader
         width: parent.width
         sourceComponent: {
-          if (blockWrap.kind === "heading") return headingComp
           if (blockWrap.kind === "code") return codeComp
           if (blockWrap.kind === "blockquote") return quoteComp
-          if (blockWrap.kind === "list") return listComp
           if (blockWrap.kind === "table") return tableComp
           if (blockWrap.kind === "hr") return hrComp
-          return paragraphComp
+          return proseComp
         }
       }
 
@@ -56,36 +88,27 @@ Column {
   }
 
   Component {
-    id: paragraphComp
+    id: proseComp
     SafeMarkdownText {
-      property var block: ({ text: "" })
+      property var block: ({ blocks: [] })
       width: parent ? parent.width : 0
-      rawText: block.text || ""
+      richHtml: Markdown.renderProseBlocksHtml(block ? (block.blocks || []) : [], {
+        codeColor: String(root.accent),
+        accentColor: String(root.accent),
+        monoFamily: Style.font.family,
+        mutedColor: String(Util.alpha(root.foreground, 0.65)),
+        bodySize: Style.font.subtitle,
+        h1Size: Style.font.heading,
+        h2Size: Style.font.title,
+        h3Size: Style.font.subtitle
+      })
       color: root.foreground
       codeColor: root.accent
       accentColor: root.accent
       font.family: root.fontFamily
       font.pixelSize: Style.font.subtitle
-      lineHeight: 1.45
-    }
-  }
-
-  Component {
-    id: headingComp
-    SafeMarkdownText {
-      property var block: ({ level: 2, text: "" })
-      width: parent ? parent.width : 0
-      rawText: block.text || ""
-      color: root.foreground
-      codeColor: root.accent
-      accentColor: root.accent
-      font.family: root.fontFamily
-      font.bold: true
-      font.pixelSize: block.level === 1
-        ? Style.font.heading
-        : (block.level === 2 ? Style.font.title : Style.font.subtitle)
-      topPadding: block.level <= 2 ? Style.spacing.sm : Style.spacing.xs
-      lineHeight: 1.3
+      keyHandler: root.keyHandler
+      onSelectionActivated: function(ed) { root.registerSelection(ed) }
     }
   }
 
@@ -94,10 +117,18 @@ Column {
     Rectangle {
       id: codeBox
       property var block: ({ lang: "", text: "" })
+      property bool justCopied: false
       width: parent ? parent.width : 0
       implicitHeight: codeCol.implicitHeight + Style.space(18)
       radius: root.innerRadius
       color: Util.alpha(root.foreground, 0.06)
+
+      Timer {
+        id: copiedResetTimer
+        interval: 1400
+        repeat: false
+        onTriggered: codeBox.justCopied = false
+      }
 
       Column {
         id: codeCol
@@ -107,24 +138,85 @@ Column {
         anchors.margins: Style.space(9)
         spacing: Style.spacing.xs
 
-        PlainText {
-          visible: !!(codeBox.block && codeBox.block.lang)
+        Item {
           width: parent.width
-          text: codeBox.block ? String(codeBox.block.lang || "") : ""
-          color: Util.alpha(root.foreground, 0.55)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          font.bold: true
+          height: Style.space(20)
+
+          PlainText {
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            visible: !!(codeBox.block && codeBox.block.lang)
+            text: codeBox.block ? String(codeBox.block.lang || "") : ""
+            color: Util.alpha(root.foreground, 0.55)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          Rectangle {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            height: Style.space(20)
+            width: codeCopyLabel.implicitWidth + Style.space(12)
+            radius: Style.space(4)
+            color: codeBox.justCopied
+              ? Util.alpha(root.accent, 0.20)
+              : (codeCopyMouse.containsMouse ? Util.alpha(root.foreground, 0.14) : Util.alpha(root.foreground, 0.06))
+
+            PlainText {
+              id: codeCopyLabel
+              anchors.centerIn: parent
+              text: codeBox.justCopied ? "✓ Copied" : "Copy"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: codeBox.justCopied ? root.accent : Util.alpha(root.foreground, 0.72)
+            }
+
+            MouseArea {
+              id: codeCopyMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                var txt = codeBox.block ? String(codeBox.block.text || "") : ""
+                if (txt.length > 0) {
+                  root.copySnippetRequested(txt)
+                  codeBox.justCopied = true
+                  copiedResetTimer.restart()
+                }
+              }
+            }
+          }
         }
 
-        PlainText {
+        TextEdit {
+          id: codeEdit
           width: parent.width
+          readOnly: true
+          selectByMouse: true
+          selectByKeyboard: true
+          persistentSelection: true
+          cursorVisible: false
+          activeFocusOnTab: false
+          textFormat: TextEdit.PlainText
           text: codeBox.block ? String(codeBox.block.text || "") : ""
           color: root.foreground
+          selectionColor: Util.alpha(root.accent, 0.30)
+          selectedTextColor: root.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.WrapAnywhere
-          lineHeight: 1.38
+          wrapMode: TextEdit.WrapAnywhere
+
+          Keys.priority: Keys.BeforeItem
+          Keys.forwardTo: root.keyHandler ? [root.keyHandler] : []
+
+          onSelectedTextChanged: {
+            if (selectedText.length > 0) root.registerSelection(codeEdit)
+          }
+
+          HoverHandler {
+            cursorShape: Qt.IBeamCursor
+          }
         }
       }
     }
@@ -159,55 +251,9 @@ Column {
         accentColor: root.accent
         font.family: root.fontFamily
         font.pixelSize: Style.font.subtitle
-        lineHeight: 1.42
-      }
-    }
-  }
-
-  Component {
-    id: listComp
-    Column {
-      id: listCol
-      property var block: ({ ordered: false, items: [] })
-      width: parent ? parent.width : 0
-      spacing: Style.spacing.xs
-
-      Repeater {
-        // Qt can expose nested arrays as sequence objects. Repeater accepts both.
-        model: listCol.block.items || []
-
-        Item {
-          id: itemRow
-          required property var modelData
-          readonly property real indentPx: Style.space(14) * (modelData.indent || 0)
-          readonly property real markerWidth: listCol.block.ordered ? Style.space(22) : Style.space(14)
-
-          width: listCol.width
-          height: itemBody.implicitHeight
-
-          PlainText {
-            x: itemRow.indentPx
-            width: itemRow.markerWidth
-            text: itemRow.modelData.marker || "•"
-            color: Util.alpha(root.foreground, 0.65)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.subtitle
-            lineHeight: 1.45
-          }
-
-          SafeMarkdownText {
-            id: itemBody
-            x: itemRow.indentPx + itemRow.markerWidth + Style.space(4)
-            width: Math.max(Style.space(40), itemRow.width - x)
-            rawText: itemRow.modelData.text || ""
-            color: root.foreground
-            codeColor: root.accent
-            accentColor: root.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.subtitle
-            lineHeight: 1.45
-          }
-        }
+        lineHeightFactor: 1.42
+        keyHandler: root.keyHandler
+        onSelectionActivated: function(ed) { root.registerSelection(ed) }
       }
     }
   }
@@ -249,7 +295,9 @@ Column {
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               font.bold: true
-              lineHeight: 1.3
+              lineHeightFactor: 1.3
+              keyHandler: root.keyHandler
+              onSelectionActivated: function(ed) { root.registerSelection(ed) }
             }
           }
         }
@@ -282,7 +330,9 @@ Column {
                 accentColor: root.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
-                lineHeight: 1.32
+                lineHeightFactor: 1.32
+                keyHandler: root.keyHandler
+                onSelectionActivated: function(ed) { root.registerSelection(ed) }
               }
             }
           }

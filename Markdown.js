@@ -241,6 +241,109 @@ function parseBlocks(markdownText) {
   return blocks
 }
 
+// Coalesce contiguous prose blocks (headings, paragraphs, lists) into a single
+// continuous flow so users can drag-select smoothly across them, while keeping
+// card blocks (code, blockquote, table, hr) as distinct styled elements.
+function groupBlocksForRender(blocks) {
+  var src = blocks || []
+  var out = []
+  var prose = []
+
+  function flushProse() {
+    if (prose.length > 0) {
+      out.push({ type: "prose", blocks: prose })
+      prose = []
+    }
+  }
+
+  for (var i = 0; i < src.length; i++) {
+    var b = src[i]
+    if (!b) continue
+    var kind = String(b.type || "paragraph")
+    if (kind === "heading" || kind === "paragraph" || kind === "list") {
+      prose.push(b)
+    } else {
+      flushProse()
+      out.push(b)
+    }
+  }
+  flushProse()
+  return out
+}
+
+function safePx(val, fallback) {
+  var n = Math.round(Number(val))
+  if (!isFinite(n) || n < 6 || n > 96) return fallback
+  return n
+}
+
+// Render a sequence of prose blocks (heading, paragraph, list) into sanitized
+// Qt RichText HTML. Every user/model string passes through renderInlineHtml()
+// or escapeHtml() so untrusted HTML/images can never be interpreted.
+function renderProseBlocksHtml(proseBlocks, opts) {
+  var list = proseBlocks || []
+  if (list.length === 0) return ""
+
+  var o = opts || ({})
+  var codeColor = o.codeColor || ""
+  var accentColor = o.accentColor || ""
+  var monoFamily = o.monoFamily || ""
+  var mutedHex = safeColorAttr(o.mutedColor)
+  var bodyPx = safePx(o.bodySize, 15)
+  var h1Px = safePx(o.h1Size, 20)
+  var h2Px = safePx(o.h2Size, 17)
+  var h3Px = safePx(o.h3Size, 15)
+
+  var parts = []
+  for (var i = 0; i < list.length; i++) {
+    var b = list[i]
+    if (!b) continue
+    var isLast = (i === list.length - 1)
+    var kind = String(b.type || "paragraph")
+
+    if (kind === "heading") {
+      var lvl = Number(b.level) || 2
+      var hPx = lvl === 1 ? h1Px : (lvl === 2 ? h2Px : h3Px)
+      var topM = (i === 0) ? 0 : (lvl <= 2 ? 12 : 8)
+      var botM = isLast ? 0 : 8
+      var hHtml = renderInlineHtml(b.text || "", codeColor, accentColor, monoFamily)
+      parts.push(
+        '<p style="margin-top:' + topM + "px; margin-bottom:" + botM
+        + "px; line-height:130%; font-size:" + hPx + 'px; font-weight:700;">'
+        + hHtml + "</p>"
+      )
+    } else if (kind === "list") {
+      var items = b.items || []
+      for (var j = 0; j < items.length; j++) {
+        var it = items[j]
+        if (!it) continue
+        var lastItem = (j === items.length - 1)
+        var itemBot = lastItem ? (isLast ? 0 : 10) : 4
+        var indentPx = Math.max(0, Math.min(2, Number(it.indent) || 0)) * 16
+        var marker = escapeHtml(String(it.marker || "•"))
+        var markerHtml = mutedHex
+          ? '<font color="' + mutedHex + '">' + marker + "</font>&nbsp;&nbsp;"
+          : (marker + "&nbsp;&nbsp;")
+        var itHtml = renderInlineHtml(it.text || "", codeColor, accentColor, monoFamily)
+        parts.push(
+          '<p style="margin-top:0px; margin-bottom:' + itemBot
+          + "px; margin-left:" + indentPx + "px; line-height:145%; font-size:" + bodyPx + 'px;">'
+          + markerHtml + itHtml + "</p>"
+        )
+      }
+    } else {
+      var pBot = isLast ? 0 : 10
+      var pHtml = renderInlineHtml(b.text || "", codeColor, accentColor, monoFamily)
+      parts.push(
+        '<p style="margin-top:0px; margin-bottom:' + pBot
+        + "px; line-height:145%; font-size:" + bodyPx + 'px;">'
+        + pHtml + "</p>"
+      )
+    }
+  }
+  return parts.join("")
+}
+
 function stripInlineMarkdown(line) {
   var out = String(line || "")
   // Preserve inline code content without backticks

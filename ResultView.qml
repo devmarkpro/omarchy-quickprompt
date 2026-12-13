@@ -21,6 +21,8 @@ Item {
 
   property bool originalExpanded: false
   property bool userScrolledUp: false
+  property string copiedToastText: ""
+  property var externalSelectionEditor: null
 
   signal backRequested()
   signal closeRequested()
@@ -32,6 +34,14 @@ Item {
   readonly property bool hasResult: resultText.length > 0
   readonly property string originalText: service ? service.activeOriginalText : ""
   readonly property bool hasOriginal: originalText.length > 0
+  readonly property string selectedOutputText: {
+    if (markdownView.hasSelection) return markdownView.selectedText
+    if (externalSelectionEditor && externalSelectionEditor.selectedText && externalSelectionEditor.selectedText.length > 0) {
+      return String(externalSelectionEditor.selectedText).replace(/\u2029|\u2028/g, "\n")
+    }
+    return ""
+  }
+  readonly property bool hasOutputSelection: selectedOutputText.length > 0
 
   readonly property bool isMultilineTerminal: !!(service && service.activeWindowIsTerminal && resultText.indexOf("\n") !== -1)
   readonly property bool isClipboardFallback: !!(service && service.activeSourceUsed !== "primary")
@@ -45,10 +55,41 @@ Item {
   function prepare() {
     originalExpanded = false
     userScrolledUp = false
+    copiedToastText = ""
+    clearOutputSelection()
     actionPopover.close()
     refineField.text = ""
     resultFlick.contentY = 0
     focusActiveControl()
+  }
+
+  function registerExternalSelection(editor) {
+    markdownView.clearSelection()
+    if (externalSelectionEditor && externalSelectionEditor !== editor) {
+      try { externalSelectionEditor.deselect() } catch (e) {}
+    }
+    externalSelectionEditor = editor || null
+  }
+
+  function clearOutputSelection() {
+    markdownView.clearSelection()
+    if (externalSelectionEditor) {
+      try { externalSelectionEditor.deselect() } catch (e) {}
+      externalSelectionEditor = null
+    }
+  }
+
+  function showCopiedToast(label) {
+    copiedToastText = String(label || "✓ Copied")
+    copiedToastTimer.restart()
+  }
+
+  function copyOutputSelection() {
+    var sel = selectedOutputText
+    if (!sel || !service) return false
+    service.copyText(sel)
+    showCopiedToast("✓ Copied selection")
+    return true
   }
 
   function focusActiveControl() {
@@ -94,6 +135,9 @@ Item {
 
   function buildActions() {
     var list = []
+    if (hasOutputSelection) {
+      list.push({ id: "copy-selection", icon: "󰆏", label: "Copy Selection", shortcut: "^C" })
+    }
     if (isRunning) {
       list.push({ id: "stop", icon: "󰓛", label: strings.t("result.stop"), shortcut: "Esc", destructive: true })
     } else {
@@ -123,7 +167,10 @@ Item {
   }
 
   function executeAction(actionId) {
-    if (actionId === "stop") {
+    if (actionId === "copy-selection") {
+      copyOutputSelection()
+      return
+    } else if (actionId === "stop") {
       if (service) service.cancelRun()
     } else if (actionId === "paste") {
       executePaste()
@@ -166,15 +213,29 @@ Item {
       event.accepted = true
       return true
     }
-    if (ctrl && shift && event.key === Qt.Key_C && root.hasResult) {
-      root.executeCopyPlain()
-      event.accepted = true
-      return true
+    if (ctrl && shift && event.key === Qt.Key_C) {
+      if (!inRefineField && root.hasOutputSelection) {
+        root.copyOutputSelection()
+        event.accepted = true
+        return true
+      }
+      if (root.hasResult) {
+        root.executeCopyPlain()
+        event.accepted = true
+        return true
+      }
     }
-    if (ctrl && event.key === Qt.Key_C && root.hasResult && (!inRefineField || refineField.selectedText.length === 0)) {
-      root.executeCopy()
-      event.accepted = true
-      return true
+    if (ctrl && event.key === Qt.Key_C) {
+      if (!inRefineField && root.hasOutputSelection) {
+        root.copyOutputSelection()
+        event.accepted = true
+        return true
+      }
+      if (root.hasResult && (!inRefineField || refineField.selectedText.length === 0)) {
+        root.executeCopy()
+        event.accepted = true
+        return true
+      }
     }
     if (ctrl && event.key === Qt.Key_R && !root.isRunning) {
       if (root.service) root.service.regenerate()
@@ -232,10 +293,15 @@ Item {
     userScrolledUp = (maxY - nextY) > Style.space(24)
   }
 
-  // Esc ladder: close actions -> cancel stream -> clear refine -> back to picker
+  // Esc ladder: close actions -> clear text selection -> cancel stream -> clear refine -> back to picker
   function handleEscape() {
     if (actionPopover.opened) {
       actionPopover.close()
+      focusActiveControl()
+      return true
+    }
+    if (hasOutputSelection) {
+      clearOutputSelection()
       focusActiveControl()
       return true
     }
@@ -263,6 +329,13 @@ Item {
         if (maxY > 0) resultFlick.contentY = maxY
       })
     }
+  }
+
+  Timer {
+    id: copiedToastTimer
+    interval: 1600
+    repeat: false
+    onTriggered: root.copiedToastText = ""
   }
 
   Item {
@@ -469,6 +542,7 @@ Item {
       clip: true
 
       Flickable {
+        id: origFlick
         anchors.fill: parent
         anchors.leftMargin: Style.space(16)
         anchors.rightMargin: Style.space(16)
@@ -476,18 +550,44 @@ Item {
         anchors.bottomMargin: Style.space(10)
         contentWidth: width
         contentHeight: origText.implicitHeight
+        interactive: false
         clip: true
         boundsBehavior: Flickable.StopAtBounds
 
-        PlainText {
+        WheelHandler {
+          acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+          target: null
+          onWheel: function(event) { Util.wheelScroll(origFlick, event, Style.font.bodySmall * 3) }
+        }
+
+        TextEdit {
           id: origText
           width: parent.width
+          readOnly: true
+          selectByMouse: true
+          selectByKeyboard: true
+          persistentSelection: true
+          cursorVisible: false
+          activeFocusOnTab: false
+          textFormat: TextEdit.PlainText
           text: root.originalText
           color: Util.alpha(root.foreground, 0.72)
+          selectionColor: Util.alpha(root.selectedText, 0.30)
+          selectedTextColor: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
-          lineHeight: 1.35
+          wrapMode: TextEdit.Wrap
+
+          Keys.priority: Keys.BeforeItem
+          Keys.forwardTo: [resultKeys]
+
+          onSelectedTextChanged: {
+            if (selectedText.length > 0) root.registerExternalSelection(origText)
+          }
+
+          HoverHandler {
+            cursorShape: Qt.IBeamCursor
+          }
         }
       }
     }
@@ -518,6 +618,7 @@ Item {
         anchors.rightMargin: Style.space(20)
         anchors.topMargin: Style.space(16)
         anchors.bottomMargin: Style.space(12)
+        interactive: false
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         contentWidth: width
@@ -549,6 +650,7 @@ Item {
           }
 
           MarkdownView {
+            id: markdownView
             visible: root.hasResult
             width: parent.width
             sourceText: root.resultText
@@ -557,6 +659,19 @@ Item {
             accent: root.selectedText
             fontFamily: root.fontFamily
             innerRadius: root.innerRadius
+            keyHandler: resultKeys
+            onSelectionActivated: {
+              if (root.externalSelectionEditor) {
+                try { root.externalSelectionEditor.deselect() } catch (e) {}
+                root.externalSelectionEditor = null
+              }
+            }
+            onCopySnippetRequested: function(txt) {
+              if (root.service && txt) {
+                root.service.copyText(txt)
+                root.showCopiedToast("✓ Copied code")
+              }
+            }
           }
 
           PlainText {
@@ -594,14 +709,34 @@ Item {
               }
             }
 
-            PlainText {
+            TextEdit {
+              id: errorTextEdit
               width: parent.width
+              readOnly: true
+              selectByMouse: true
+              selectByKeyboard: true
+              persistentSelection: true
+              cursorVisible: false
+              activeFocusOnTab: false
+              textFormat: TextEdit.PlainText
               text: root.errorText
               color: Util.alpha(root.foreground, 0.72)
+              selectionColor: Util.alpha(root.selectedText, 0.30)
+              selectedTextColor: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
-              wrapMode: Text.Wrap
-              lineHeight: 1.4
+              wrapMode: TextEdit.Wrap
+
+              Keys.priority: Keys.BeforeItem
+              Keys.forwardTo: [resultKeys]
+
+              onSelectedTextChanged: {
+                if (selectedText.length > 0) root.registerExternalSelection(errorTextEdit)
+              }
+
+              HoverHandler {
+                cursorShape: Qt.IBeamCursor
+              }
             }
           }
         }
@@ -648,6 +783,9 @@ Item {
             : root.strings.t("result.refinePlaceholder").arg(
                 root.safeToPaste ? root.strings.t("result.paste").toLowerCase() : root.strings.t("result.copy").toLowerCase()
               )
+          onActiveFocusChanged: {
+            if (activeFocus) root.clearOutputSelection()
+          }
           Keys.onPressed: function(event) {
             if (root.handleSharedKey(event, true)) return
             var shift = !!(event.modifiers & Qt.ShiftModifier)
@@ -673,60 +811,141 @@ Item {
       width: parent.width
       height: Style.space(40)
 
-      // Left: Stop (while running) or Regenerate ^R (when idle)
-      Rectangle {
+      // Left: Stop / Regenerate ^R + optional selection-copy / copied feedback pill
+      Row {
         anchors.left: parent.left
         anchors.leftMargin: Style.space(12)
         anchors.verticalCenter: parent.verticalCenter
-        height: Style.space(26)
-        width: leftActionRow.implicitWidth + Style.space(12)
-        radius: Style.space(5)
-        color: leftActionMouse.containsMouse
-          ? (root.isRunning ? Util.alpha(Commons.Color.urgent, 0.14) : Util.alpha(root.foreground, 0.08))
-          : "transparent"
+        spacing: Style.space(8)
 
-        Row {
-          id: leftActionRow
-          anchors.centerIn: parent
-          spacing: Style.space(6)
+        Rectangle {
+          anchors.verticalCenter: parent.verticalCenter
+          height: Style.space(26)
+          width: leftActionRow.implicitWidth + Style.space(12)
+          radius: Style.space(5)
+          color: leftActionMouse.containsMouse
+            ? (root.isRunning ? Util.alpha(Commons.Color.urgent, 0.14) : Util.alpha(root.foreground, 0.08))
+            : "transparent"
 
-          PlainText {
-            text: root.isRunning ? root.strings.t("result.stop") : root.strings.t("result.retry")
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            color: root.isRunning ? Commons.Color.urgent : Util.alpha(root.foreground, 0.68)
-            anchors.verticalCenter: parent.verticalCenter
-          }
-
-          Rectangle {
-            width: leftKeyLabel.implicitWidth + Style.space(10)
-            height: Style.space(18)
-            radius: Style.space(4)
-            color: Util.alpha(root.foreground, 0.08)
-            anchors.verticalCenter: parent.verticalCenter
+          Row {
+            id: leftActionRow
+            anchors.centerIn: parent
+            spacing: Style.space(6)
 
             PlainText {
-              id: leftKeyLabel
-              anchors.centerIn: parent
-              text: root.isRunning ? "Esc" : "^R"
+              text: root.isRunning ? root.strings.t("result.stop") : root.strings.t("result.retry")
               font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              color: root.isRunning ? Commons.Color.urgent : Util.alpha(root.foreground, 0.60)
+              font.pixelSize: Style.font.bodySmall
+              color: root.isRunning ? Commons.Color.urgent : Util.alpha(root.foreground, 0.68)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Rectangle {
+              width: leftKeyLabel.implicitWidth + Style.space(10)
+              height: Style.space(18)
+              radius: Style.space(4)
+              color: Util.alpha(root.foreground, 0.08)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                id: leftKeyLabel
+                anchors.centerIn: parent
+                text: root.isRunning ? "Esc" : "^R"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: root.isRunning ? Commons.Color.urgent : Util.alpha(root.foreground, 0.60)
+              }
+            }
+          }
+
+          MouseArea {
+            id: leftActionMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              if (root.isRunning) {
+                if (root.service) root.service.cancelRun()
+              } else if (root.service) {
+                root.service.regenerate()
+              }
             }
           }
         }
 
-        MouseArea {
-          id: leftActionMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: {
-            if (root.isRunning) {
-              if (root.service) root.service.cancelRun()
-            } else if (root.service) {
-              root.service.regenerate()
+        // Brief confirmation pill after copying selection or code block
+        Rectangle {
+          visible: root.copiedToastText.length > 0
+          anchors.verticalCenter: parent.verticalCenter
+          height: Style.space(24)
+          width: toastLabel.implicitWidth + Style.space(14)
+          radius: Style.space(5)
+          color: Util.alpha(root.selectedText, 0.16)
+          border.width: 1
+          border.color: Util.alpha(root.selectedText, 0.35)
+
+          PlainText {
+            id: toastLabel
+            anchors.centerIn: parent
+            text: root.copiedToastText
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            color: root.selectedText
+          }
+        }
+
+        // Clickable Copy Selection chip when output text is highlighted
+        Rectangle {
+          visible: root.hasOutputSelection && root.copiedToastText.length === 0
+          anchors.verticalCenter: parent.verticalCenter
+          height: Style.space(26)
+          width: copySelRow.implicitWidth + Style.space(12)
+          radius: Style.space(5)
+          color: copySelMouse.containsMouse
+            ? Util.alpha(root.selectedText, 0.22)
+            : Util.alpha(root.selectedText, 0.12)
+          border.width: 1
+          border.color: Util.alpha(root.selectedText, 0.30)
+
+          Row {
+            id: copySelRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+
+            PlainText {
+              text: "Copy selection"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              color: root.selectedText
+              anchors.verticalCenter: parent.verticalCenter
             }
+
+            Rectangle {
+              width: copySelKey.implicitWidth + Style.space(8)
+              height: Style.space(16)
+              radius: Style.space(3)
+              color: Util.alpha(root.selectedText, 0.16)
+              anchors.verticalCenter: parent.verticalCenter
+
+              PlainText {
+                id: copySelKey
+                anchors.centerIn: parent
+                text: "^C"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: root.selectedText
+              }
+            }
+          }
+
+          MouseArea {
+            id: copySelMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.copyOutputSelection()
           }
         }
       }

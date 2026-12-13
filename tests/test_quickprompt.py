@@ -16,6 +16,7 @@ from unittest import mock
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 RUNNER_PATH = PLUGIN_DIR / "worker" / "runner.py"
 SYNC_BINDINGS_PATH = PLUGIN_DIR / "worker" / "sync_bindings.py"
+CAPTURE_CONTEXT_PATH = PLUGIN_DIR / "worker" / "capture_context.py"
 MODEL_JS_PATH = PLUGIN_DIR / "PromptModel.js"
 MARKDOWN_JS_PATH = PLUGIN_DIR / "Markdown.js"
 DEFAULTS_PATH = PLUGIN_DIR / "defaults" / "prompts.json"
@@ -36,6 +37,10 @@ def load_runner_module():
 
 def load_sync_bindings_module():
     return load_module("prompt_sync_bindings", SYNC_BINDINGS_PATH)
+
+
+def load_capture_context_module():
+    return load_module("prompt_capture_context", CAPTURE_CONTEXT_PATH)
 
 
 def run_js_file(path: Path, expr: str):
@@ -96,6 +101,26 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(
             self.runner.compose_prompt("Hello", "Return only text."),
             "Instructions: Return only text.\n\nHello",
+        )
+        acp_prompt = self.runner.compose_acp_prompt("Hello", "Return only text.")
+        self.assertIn("Return only text.", acp_prompt)
+        self.assertIn("do not invoke any tools", acp_prompt.lower())
+        self.assertTrue(acp_prompt.endswith("\n\nHello"))
+
+    def test_build_permission_denial_result_prefers_reject_option(self) -> None:
+        params = {
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ]
+        }
+        self.assertEqual(
+            self.runner.build_permission_denial_result(params),
+            {"outcome": {"outcome": "selected", "optionId": "deny"}},
+        )
+        self.assertEqual(
+            self.runner.build_permission_denial_result({"options": []}),
+            {"outcome": {"outcome": "cancelled"}},
         )
 
     def test_sanitize_error_strips_ansi_and_bounds_length(self) -> None:
@@ -341,7 +366,9 @@ class PromptModelJsTests(unittest.TestCase):
             self.assertNotRegex(text, r"\bText\s*\{", f"Raw Text element found in {qml.name}; use PlainText")
 
         safe_md = (PLUGIN_DIR / "SafeMarkdownText.qml").read_text(encoding="utf-8")
-        self.assertIn("textFormat: Text.StyledText", safe_md)
+        self.assertIn("textFormat: TextEdit.RichText", safe_md)
+        self.assertIn("readOnly: true", safe_md)
+        self.assertIn("selectByMouse: true", safe_md)
         self.assertIn("Markdown.renderInlineHtml(", safe_md)
 
     def test_shortcut_normalization_and_display(self) -> None:
@@ -489,6 +516,164 @@ class MarkdownJsTests(unittest.TestCase):
             "echo hi\n\n"
             "See Omarchy (https://omarchy.org) now.",
         )
+
+    def test_group_and_render_prose_blocks_coalesces_and_escapes(self) -> None:
+        sample = (
+            "# Overview\n\n"
+            "First paragraph with **bold** and <script>bad()</script>.\n\n"
+            "- Bullet ![img](https://evil.invalid/x.png) one\n"
+            "- Bullet two\n\n"
+            "```py\n"
+            "print(1)\n"
+            "```\n\n"
+            "Closing line."
+        )
+        grouped = run_markdown_js(f"groupBlocksForRender(parseBlocks({json.dumps(sample)}))")
+        self.assertEqual([b["type"] for b in grouped], ["prose", "code", "prose"])
+        self.assertEqual([b["type"] for b in grouped[0]["blocks"]], ["heading", "paragraph", "list"])
+
+        html = run_markdown_js(
+            f"renderProseBlocksHtml(groupBlocksForRender(parseBlocks({json.dumps(sample)}))[0].blocks, "
+            '{codeColor: "#7aa2f7", accentColor: "#7aa2f7", monoFamily: "monospace", bodySize: 15})'
+        )
+        self.assertIn("<b>bold</b>", html)
+        self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", html)
+        self.assertNotIn("<script", html.lower())
+        self.assertNotIn("<img", html.lower())
+        self.assertIn("Bullet img one", html)
+        self.assertIn("Bullet two", html)
+
+
+class CaptureContextTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.capture = load_capture_context_module()
+
+    def test_synthetic_copy_captures_selection_and_restores_text_clipboard(self) -> None:
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = object()
+        watch_lines = iter(["EVENT:data", "EVENT:data"])
+
+        with (
+            mock.patch.object(self.capture, "read_active_window", return_value=("0x1234", False)),
+            mock.patch.object(
+                self.capture,
+                "snapshot_clipboard",
+                return_value={"kind": "text", "mime": "text/plain;charset=utf-8", "data": b"Old clip", "text": "Old clip"},
+            ),
+            mock.patch.object(self.capture.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(self.capture, "_read_watch_line", side_effect=lambda proc, timeout: next(watch_lines, None)),
+            mock.patch.object(self.capture, "dispatch_copy_shortcut", return_value=True) as mock_dispatch,
+            mock.patch.object(self.capture, "read_mime_types", return_value=["text/plain;charset=utf-8"]),
+            mock.patch.object(self.capture, "read_wayland_text", return_value="Selected in Capacities") as mock_read,
+            mock.patch.object(self.capture, "restore_clipboard") as mock_restore,
+        ):
+            result = self.capture.capture_context()
+
+        self.assertEqual(
+            result,
+            {
+                "address": "0x1234",
+                "isTerminal": False,
+                "primary": "Selected in Capacities",
+                "clipboard": "Old clip",
+            },
+        )
+        mock_dispatch.assert_called_once_with("0x1234", False)
+        mock_read.assert_called_once_with(primary=False, types=["text/plain;charset=utf-8"], timeout=0.35)
+        mock_restore.assert_called_once()
+        fake_proc.terminate.assert_called_once()
+
+    def test_falls_back_to_primary_when_synthetic_copy_has_no_selection(self) -> None:
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = object()
+        # Only the initial watch event arrives; no clipboard update after Ctrl+C.
+        watch_lines = iter(["EVENT:data"])
+
+        with (
+            mock.patch.object(self.capture, "read_active_window", return_value=("0x1234", True)),
+            mock.patch.object(
+                self.capture,
+                "snapshot_clipboard",
+                return_value={"kind": "text", "mime": "text/plain", "data": b"Old clip", "text": "Old clip"},
+            ),
+            mock.patch.object(self.capture.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(self.capture, "_read_watch_line", side_effect=lambda proc, timeout: next(watch_lines, None)),
+            mock.patch.object(self.capture, "dispatch_copy_shortcut", return_value=True) as mock_dispatch,
+            mock.patch.object(self.capture, "read_wayland_text", return_value="Primary fallback") as mock_read,
+            mock.patch.object(self.capture, "restore_clipboard") as mock_restore,
+        ):
+            result = self.capture.capture_context()
+
+        self.assertEqual(result["primary"], "Primary fallback")
+        self.assertEqual(result["clipboard"], "Old clip")
+        mock_dispatch.assert_called_once_with("0x1234", True)
+        mock_read.assert_called_once_with(primary=True, timeout=0.35)
+        mock_restore.assert_not_called()
+
+    def test_dispatch_copy_shortcut_uses_terminal_mods_and_releases_key(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_ok(args: list[str], timeout: float = 0.2) -> bool:
+            calls.append(args)
+            return True
+
+        with mock.patch.object(self.capture, "_hypr_dispatch_ok", side_effect=fake_ok):
+            self.assertTrue(self.capture.dispatch_copy_shortcut("0xabc", is_terminal=True, hold_seconds=0.0))
+            self.assertTrue(self.capture.dispatch_copy_shortcut("0xabc", is_terminal=False, hold_seconds=0.0))
+
+        self.assertEqual(
+            calls,
+            [
+                ['hl.dsp.send_key_state({ mods = "CTRL SHIFT", key = "C", state = "down" })'],
+                ['hl.dsp.send_key_state({ mods = "CTRL SHIFT", key = "C", state = "up" })'],
+                ['hl.dsp.send_key_state({ mods = "CTRL", key = "C", state = "down" })'],
+                ['hl.dsp.send_key_state({ mods = "CTRL", key = "C", state = "up" })'],
+            ],
+        )
+
+    def test_restore_clipboard_handles_text_image_empty_and_sensitive_without_pipes(self) -> None:
+        run_calls: list[tuple[list[str], dict]] = []
+
+        def fake_run(cmd, **kwargs):
+            run_calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(self.capture.subprocess, "run", side_effect=fake_run):
+            self.capture.restore_clipboard({"kind": "empty", "mime": "", "data": b"", "text": ""})
+            self.capture.restore_clipboard({"kind": "text", "mime": "UTF8_STRING", "data": b"hello", "text": "hello"})
+            self.capture.restore_clipboard({"kind": "image", "mime": "image/png", "data": b"\x89PNG", "text": ""})
+            self.capture.restore_clipboard(
+                {"kind": "sensitive", "mime": "text/plain", "data": b"s3cr3t", "text": ""}
+            )
+
+        self.assertEqual(run_calls[0][0], ["wl-copy", "--clear"])
+        self.assertEqual(run_calls[1][0], ["wl-copy"])
+        self.assertEqual(run_calls[1][1]["input"], b"hello")
+        self.assertEqual(run_calls[2][0], ["wl-copy", "--type", "image/png"])
+        self.assertEqual(run_calls[2][1]["input"], b"\x89PNG")
+        self.assertEqual(run_calls[3][0], ["wl-copy", "--sensitive"])
+        self.assertEqual(run_calls[3][1]["input"], b"s3cr3t")
+        for _, kwargs in run_calls:
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_sensitive_clipboard_is_not_exposed_as_context(self) -> None:
+        with (
+            mock.patch.object(
+                self.capture,
+                "read_mime_types",
+                return_value=["text/plain;charset=utf-8", "x-kde-passwordManagerHint"],
+            ),
+            mock.patch.object(self.capture, "read_cmd_bytes", return_value=b"super-secret"),
+        ):
+            snap = self.capture.snapshot_clipboard()
+            text = self.capture.read_wayland_text(primary=False, types=["text/plain", "x-kde-passwordManagerHint"])
+
+        self.assertEqual(snap["kind"], "sensitive")
+        self.assertEqual(snap["text"], "")
+        self.assertEqual(snap["data"], b"super-secret")
+        self.assertEqual(text, "")
 
 
 if __name__ == "__main__":

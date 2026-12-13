@@ -292,12 +292,34 @@ def discover_models_live(agent_id: str, warm_acp_models: list[dict[str, str]] | 
     return []
 
 
+ACP_TEXT_ONLY_POLICY = (
+    "Tools are disabled in this text-only overlay: do not invoke any tools, "
+    "read files, or load skills; answer directly with text only."
+)
+
+
 def compose_prompt(prompt: str, system: str) -> str:
     sys_text = (system or "").strip()
     body = (prompt or "").strip()
     if not sys_text:
         return body
     return f"Instructions: {sys_text}\n\n{body}"
+
+
+def compose_acp_prompt(prompt: str, system: str) -> str:
+    sys_text = (system or "").strip()
+    combined = f"{sys_text} {ACP_TEXT_ONLY_POLICY}" if sys_text else ACP_TEXT_ONLY_POLICY
+    return compose_prompt(prompt, combined)
+
+
+def build_permission_denial_result(params: dict[str, Any] | None) -> dict[str, Any]:
+    options = (params or {}).get("options") or []
+    if isinstance(options, list):
+        for preferred_kind in ("reject_once", "reject_always"):
+            for opt in options:
+                if isinstance(opt, dict) and opt.get("kind") == preferred_kind and opt.get("optionId"):
+                    return {"outcome": {"outcome": "selected", "optionId": str(opt["optionId"])}}
+    return {"outcome": {"outcome": "cancelled"}}
 
 
 def build_restricted_env(agent_id: str) -> dict[str, str] | None:
@@ -507,7 +529,13 @@ class AcpEngine:
                 return None, 0
             self._stdout_buf.extend(chunk)
 
-    def _wait_response(self, expected_id: int, on_update=None, deadline: float | None = None) -> dict[str, Any]:
+    def _wait_response(
+        self,
+        expected_id: int,
+        on_update=None,
+        deadline: float | None = None,
+        on_permission_denied=None,
+    ) -> dict[str, Any]:
         if not self.proc or not self.proc.stdout:
             raise RuntimeError(f"{self.agent_id} ACP process is not running")
         effective_deadline = deadline if deadline is not None else (time.monotonic() + self.timeout)
@@ -535,11 +563,13 @@ class AcpEngine:
 
             # Deny any server-initiated tool/permission requests so text transforms never mutate files or run shell commands.
             if "method" in msg and "id" in msg:
+                if on_permission_denied is not None:
+                    on_permission_denied()
                 try:
                     self._send({
                         "jsonrpc": "2.0",
                         "id": msg["id"],
-                        "result": {"outcome": {"outcome": "cancelled"}},
+                        "result": build_permission_denial_result(msg.get("params") if isinstance(msg.get("params"), dict) else None),
                     })
                 except OSError:
                     pass
@@ -669,6 +699,11 @@ class AcpEngine:
 
             chunks: list[str] = []
             total_len = 0
+            permission_denied = False
+
+            def mark_permission_denied() -> None:
+                nonlocal permission_denied
+                permission_denied = True
 
             def handle_update(params: dict[str, Any]) -> None:
                 nonlocal total_len
@@ -690,20 +725,40 @@ class AcpEngine:
                 total_len += len(piece)
                 on_chunk(piece)
 
-            prompt_id = self._next_id()
-            self._send({
-                "jsonrpc": "2.0",
-                "id": prompt_id,
-                "method": "session/prompt",
-                "params": {
-                    "sessionId": sid,
-                    "prompt": [{"type": "text", "text": prompt_text}],
-                },
-            })
-            result = self._wait_response(prompt_id, on_update=handle_update, deadline=deadline)
-            self.last_used = time.monotonic()
+            def send_turn(text: str) -> dict[str, Any]:
+                pid = self._next_id()
+                self._send({
+                    "jsonrpc": "2.0",
+                    "id": pid,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": text}],
+                    },
+                })
+                return self._wait_response(
+                    pid,
+                    on_update=handle_update,
+                    deadline=deadline,
+                    on_permission_denied=mark_permission_denied,
+                )
+
+            result = send_turn(prompt_text)
             stop_reason = str(result.get("stopReason") or "")
             cancelled = self._cancel_event.is_set() or stop_reason == "cancelled"
+
+            # If a user rule/skill caused the agent to attempt a tool call and
+            # end the turn with no text after denial, retry once directly.
+            if not chunks and permission_denied and not cancelled:
+                permission_denied = False
+                result = send_turn(
+                    "Tool calls and file reads are disabled in this overlay. "
+                    "Answer the previous request directly using text only."
+                )
+                stop_reason = str(result.get("stopReason") or "")
+                cancelled = self._cancel_event.is_set() or stop_reason == "cancelled"
+
+            self.last_used = time.monotonic()
             return "".join(chunks), self.active_model, cancelled
 
 
@@ -1186,7 +1241,11 @@ class PromptWorker:
                 if use_acp:
                     eng = self._get_acp(agent_id)
                     self.active_acp = eng
-                    turn_text = refine_instruction if is_refine else compose_prompt(prompt, system)
+                    turn_text = (
+                        f"{refine_instruction}\n\n({ACP_TEXT_ONLY_POLICY})"
+                        if is_refine
+                        else compose_acp_prompt(prompt, system)
+                    )
                     try:
                         output, resolved_model, cancelled = eng.run_turn(
                             turn_text,
@@ -1218,6 +1277,9 @@ class PromptWorker:
                 if cancelled or self.cancel_flag.is_set():
                     emit({"event": "cancelled", "runId": run_id, "elapsedMs": elapsed_ms})
                     return
+
+                if not output.strip():
+                    raise RuntimeError("Agent returned an empty response.")
 
                 self.last_context = {
                     "agent": agent_id,

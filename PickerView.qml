@@ -43,13 +43,7 @@ Item {
   readonly property var primaryEnum: (activeParsed.enums && activeParsed.enums.length > 0)
     ? activeParsed.enums[0]
     : null
-  readonly property bool anyEnumPopupOpen: {
-    for (var i = 0; i < enumRepeater.count; i++) {
-      var item = enumRepeater.itemAt(i)
-      if (item && item.popupOpen) return true
-    }
-    return false
-  }
+  readonly property bool anyEnumPopupOpen: enumPopover.opened
   readonly property string ctxSource: service ? service.effectiveContextSource : "empty"
   readonly property string ctxText: service ? service.effectiveContextText : ""
   readonly property bool canSwapContext: !!(service && service.capturedPrimary.length > 0 && service.capturedClipboard.length > 0)
@@ -90,18 +84,38 @@ Item {
   }
 
   function closeAllDropdowns() {
-    for (var i = 0; i < enumRepeater.count; i++) {
-      var item = enumRepeater.itemAt(i)
-      if (item && item.popupOpen) item.close()
+    enumPopover.close()
+  }
+
+  function openEnumAt(enumIdx, anchorItem) {
+    var p = activePrompt
+    if (!p) return false
+    var enums = activeParsed.enums || []
+    if (enumIdx < 0 || enumIdx >= enums.length) return false
+    var ph = enums[enumIdx]
+    var curVal = service ? service.lastChoiceFor(p.id, ph.key, ph.defaultValue) : ph.defaultValue
+    var targetAnchor = anchorItem || null
+    if (!targetAnchor) {
+      promptList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+      var rowItem = promptList.itemAtIndex(root.selectedIndex)
+      if (rowItem && typeof rowItem.pillItemAt === "function") {
+        targetAnchor = rowItem.pillItemAt(enumIdx)
+      }
     }
+    actionPopover.close()
+    enumPopover.open(p.id, enumIdx, ph.key, ph.label, ph.options, curVal, targetAnchor)
+    return true
   }
 
   function openPrimaryEnum() {
-    if (enumRepeater.count === 0) return false
-    var item = enumRepeater.itemAt(0)
-    if (!item) return false
-    item.open()
-    return true
+    return openEnumAt(0, null)
+  }
+
+  function openEnumForRow(rowIdx, enumIdx, anchorItem) {
+    if (rowIdx < 0 || rowIdx >= filteredPrompts.length) return
+    cursorActive = true
+    selectedIndex = rowIdx
+    openEnumAt(enumIdx, anchorItem)
   }
 
   function currentEnumOverrides(promptObj) {
@@ -559,103 +573,7 @@ Item {
       color: Util.alpha(root.foreground, 0.10)
     }
 
-    // Inline argument strip: only appears when the highlighted prompt has enum options
-    Rectangle {
-      id: inlineArgBar
-      visible: enumRepeater.count > 0 && root.filteredPrompts.length > 0
-      width: parent.width
-      height: visible ? (enumRow.implicitHeight + Style.space(12)) : 0
-      color: Util.alpha(root.foreground, 0.03)
-      z: 10
-
-      Flow {
-        id: enumRow
-        anchors.left: parent.left
-        anchors.right: tabArgHint.left
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.leftMargin: Style.space(16)
-        anchors.rightMargin: Style.space(12)
-        spacing: Style.space(10)
-
-        Repeater {
-          id: enumRepeater
-          model: root.activeParsed.enums
-
-          Row {
-            id: enumSlot
-            required property int index
-            required property var modelData
-
-            readonly property bool popupOpen: dropdown.popupOpen
-            function open() { dropdown.open() }
-            function close() { dropdown.close() }
-
-            spacing: Style.space(8)
-
-            PlainText {
-              anchors.verticalCenter: parent.verticalCenter
-              text: enumSlot.modelData.label.toUpperCase()
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 0.5
-              color: Util.alpha(root.foreground, 0.55)
-            }
-
-            SearchableDropdown {
-              id: dropdown
-              width: Style.space(168)
-              showLabel: false
-              options: enumSlot.modelData.options
-              value: (root.service && root.activePrompt)
-                ? root.service.lastChoiceFor(root.activePrompt.id, enumSlot.modelData.key, enumSlot.modelData.defaultValue)
-                : enumSlot.modelData.defaultValue
-              foreground: root.foreground
-              background: root.background
-              popupBorder: root.border
-              accent: root.selectedText
-              fontFamily: root.fontFamily
-              onPopupOpenChanged: {
-                if (!popupOpen && root.visible && !root.modalOpen) root.focusFilter()
-              }
-              onChanged: function(val) {
-                if (root.service && root.activePrompt) {
-                  root.service.setLastChoice(root.activePrompt.id, enumSlot.modelData.key, val)
-                }
-                if (enumSlot.index + 1 < enumRepeater.count) {
-                  var nextEnum = enumRepeater.itemAt(enumSlot.index + 1)
-                  if (nextEnum) Qt.callLater(function() { nextEnum.open() })
-                } else if (root.activeParsed.texts.length === 0) {
-                  Qt.callLater(function() { root.triggerRun() })
-                } else {
-                  root.focusFilter()
-                }
-              }
-            }
-          }
-        }
-      }
-
-      PlainText {
-        id: tabArgHint
-        anchors.right: parent.right
-        anchors.rightMargin: Style.space(16)
-        anchors.verticalCenter: parent.verticalCenter
-        text: "Tab"
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        color: Util.alpha(root.foreground, 0.45)
-      }
-    }
-
-    Rectangle {
-      visible: inlineArgBar.visible
-      width: parent.width
-      height: 1
-      color: Util.alpha(root.foreground, 0.08)
-    }
-
-    // 2. Single-column AI Commands list
+    // 2. Single-column AI Commands list (fixed position — never shifts vertically)
     Item {
       id: listHost
       width: parent.width
@@ -663,7 +581,6 @@ Item {
         - topBar.height
         - 2
         - footerBar.height
-        - (inlineArgBar.visible ? (inlineArgBar.height + 1) : 0)
         - (peekDrawer.visible ? (peekDrawer.height + 1) : 0)
       clip: true
 
@@ -722,10 +639,16 @@ Item {
           required property var modelData
 
           readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
+          readonly property var rowParsed: PromptModel.parsePlaceholders(modelData.template)
+          readonly property var rowEnums: (rowParsed && rowParsed.enums) ? rowParsed.enums : []
           readonly property string summaryText: root.rowSummaryText(modelData)
           readonly property string modelBadgeText: root.rowModelBadge(modelData)
           readonly property string shortcutLabel: PromptModel.formatShortcutDisplay(modelData.shortcut)
           readonly property bool showQuickDigit: root.filterText.trim().length === 0 && index < 9
+
+          function pillItemAt(enumIdx) {
+            return enumPillRepeater.itemAt(enumIdx)
+          }
 
           width: promptList.width
           height: Style.space(40)
@@ -775,8 +698,9 @@ Item {
             }
           }
 
-          // Title + muted single-line subtitle
+          // Title + inline enum pill(s) or muted single-line subtitle
           Item {
+            id: midArea
             anchors.left: iconTile.right
             anchors.leftMargin: Style.space(10)
             anchors.right: rightMeta.left
@@ -803,8 +727,129 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
               }
 
+              // Inline Raycast-style interactive enum pill(s)
+              Row {
+                id: enumPillRow
+                visible: row.rowEnums.length > 0
+                spacing: Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+
+                Repeater {
+                  id: enumPillRepeater
+                  model: row.rowEnums
+
+                  Rectangle {
+                    id: enumPill
+                    required property int index
+                    required property var modelData
+
+                    readonly property bool isPopoverOpen: enumPopover.opened
+                      && enumPopover.promptId === row.modelData.id
+                      && enumPopover.enumIndex === index
+                    readonly property string choiceValue: {
+                      // Depend on service.lastChoices so updates repaint immediately.
+                      var choices = root.service ? root.service.lastChoices : null
+                      var entry = choices && choices[row.modelData.id]
+                      if (entry && entry[modelData.key] !== undefined && entry[modelData.key] !== "") {
+                        return String(entry[modelData.key])
+                      }
+                      return String(modelData.defaultValue || "")
+                    }
+                    readonly property bool showFieldPrefix: row.rowEnums.length === 1
+                    readonly property int availWidth: Math.max(Style.space(80), midArea.width - nameText.width - Style.space(10))
+                    readonly property int maxPillWidth: row.rowEnums.length > 1
+                      ? Math.max(Style.space(80), Math.floor((availWidth - Style.space(6) * (row.rowEnums.length - 1)) / row.rowEnums.length))
+                      : availWidth
+
+                    height: Style.space(24)
+                    width: Math.min(maxPillWidth, pillContent.implicitWidth + Style.space(14))
+                    radius: Style.space(5)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: isPopoverOpen
+                      ? Util.alpha(root.selectedText, 0.22)
+                      : (row.hasCursor
+                        ? Util.alpha(root.selectedText, pillMouse.containsMouse ? 0.20 : 0.12)
+                        : Util.alpha(root.foreground, pillMouse.containsMouse ? 0.12 : 0.06))
+                    border.width: 1
+                    border.color: isPopoverOpen
+                      ? Util.alpha(root.selectedText, 0.55)
+                      : (row.hasCursor
+                        ? Util.alpha(root.selectedText, pillMouse.containsMouse ? 0.45 : 0.26)
+                        : Util.alpha(root.foreground, pillMouse.containsMouse ? 0.22 : 0.11))
+
+                    Row {
+                      id: pillContent
+                      anchors.centerIn: parent
+                      spacing: Style.space(4)
+
+                      PlainText {
+                        id: pillPrefixText
+                        visible: enumPill.showFieldPrefix
+                        text: enumPill.modelData.label + ":"
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        color: row.hasCursor
+                          ? Util.alpha(root.selectedText, 0.65)
+                          : Util.alpha(root.foreground, 0.48)
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      PlainText {
+                        id: pillValText
+                        text: enumPill.choiceValue
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        font.bold: row.hasCursor || enumPill.isPopoverOpen
+                        color: row.hasCursor
+                          ? root.selectedText
+                          : Util.alpha(root.foreground, 0.82)
+                        elide: Text.ElideRight
+                        width: Math.min(
+                          implicitWidth,
+                          Math.max(
+                            Style.space(36),
+                            enumPill.maxPillWidth - Style.space(26) - (enumPill.showFieldPrefix ? (pillPrefixText.implicitWidth + Style.space(4)) : 0)
+                          )
+                        )
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      PlainText {
+                        text: "▾"
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        color: row.hasCursor
+                          ? Util.alpha(root.selectedText, 0.72)
+                          : Util.alpha(root.foreground, 0.45)
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    MouseArea {
+                      id: pillMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onPositionChanged: function(mouse) {
+                        if (!pointerGate.moved(enumPill, mouse)) return
+                        root.cursorActive = true
+                        root.selectedIndex = row.index
+                      }
+                      onClicked: {
+                        if (enumPill.isPopoverOpen) {
+                          enumPopover.close()
+                          root.focusFilter()
+                        } else {
+                          root.openEnumForRow(row.index, enumPill.index, enumPill)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
               PlainText {
-                visible: row.summaryText.length > 0
+                visible: row.rowEnums.length === 0 && row.summaryText.length > 0
                 text: row.summaryText
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -1260,5 +1305,33 @@ Item {
       actionPopover.close()
       root.focusFilter()
     }
+  }
+
+  EnumPopover {
+    id: enumPopover
+    anchors.fill: parent
+    z: 22
+    background: root.background
+    foreground: root.foreground
+    border: root.border
+    selectedBackground: root.selectedBackground
+    selectedText: root.selectedText
+    fontFamily: root.fontFamily
+    topBound: topBar.height + Style.space(6)
+    bottomBound: footerBar.height + Style.space(6)
+    onPicked: function(pId, eIdx, eKey, val) {
+      if (root.service && pId) {
+        root.service.setLastChoice(pId, eKey, val)
+      }
+      var enums = root.activeParsed.enums || []
+      if (eIdx + 1 < enums.length) {
+        Qt.callLater(function() { root.openEnumAt(eIdx + 1, null) })
+      } else if (root.activeParsed.texts.length === 0) {
+        Qt.callLater(function() { root.triggerRun() })
+      } else {
+        root.focusFilter()
+      }
+    }
+    onDismissed: root.focusFilter()
   }
 }
